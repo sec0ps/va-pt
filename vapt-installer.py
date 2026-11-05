@@ -966,6 +966,26 @@ def install_base_dependencies():
     # NTLM tools (knowsmore, kerberoast) that DO live in user-site.
     install_one("pipx", "pipx install --force certipy-ad", "certipy-ad")
 
+    # AD attack tooling that does NTLM LDAP binds (bloodyAD, coercer, lsassy, DonPAPI,
+    # dploot) or ships its own CLI (bloodhound-python, ldeep, mitm6). Each lands in its
+    # OWN isolated pipx venv for the SAME reason certipy-ad does above: a shared user-site
+    # ldap3/impacket is exactly how certipy came to import a stale ldap3 and die on every
+    # NTLM bind. An isolated venv resolves and pins its own current ldap3 + impacket and
+    # cannot be shadowed by whatever else lands in user-site. `pipx upgrade-all` in
+    # update_toolsets() keeps every one of these current on the update pass.
+    #
+    # NOTE: "bloodhound" here is the LEGACY bloodhound-python collector, matched to the
+    # BloodHoundAD/BloodHound server cloned in the ad_windows category. If you move to
+    # BloodHound CE, swap this for "bloodhound-ce" (console script bloodhound-ce-python)
+    # AND repoint that clone at the SpecterOps/BloodHound repo, or the collector output
+    # will not match the server's import format.
+    ad_pipx = [
+        "bloodhound", "ldeep", "mitm6", "bloodyAD",
+        "coercer", "lsassy", "donpapi", "dploot",
+    ]
+    for package in ad_pipx:
+        install_one("pipx", f"pipx install {package}", package)
+
     # install managed Go toolchain, then point the environment at /usr/local/go
     install_go()
 
@@ -1302,6 +1322,26 @@ def tool_categories():
                 # run against the pipx impacket already installed in base deps; nothing to compile,
                 # so a plain clone and a plain git-pull on update (lives in update_paths below).
                 ("https://github.com/topotam/PetitPotam.git", "/vapt/ad_windows/PetitPotam", None),
+                # Coercion triggers beyond PetitPotam. krbrelayx ships printerbug.py (MS-RPRN
+                # "PrinterBug"), dnstool.py and addspn.py, and is also the relay listener used to
+                # catch a coerced DC's TGT against an unconstrained-delegation host. DFSCoerce is
+                # the MS-DFSNM trigger. Both run on the user-site impacket/dnspython/ldap3 already
+                # present, so a plain clone and a plain git-pull on update, nothing to build.
+                ("https://github.com/dirkjanm/krbrelayx.git", "/vapt/ad_windows/krbrelayx", None),
+                ("https://github.com/Wh04m1001/DFSCoerce.git", "/vapt/ad_windows/DFSCoerce", None),
+                # targetedKerberoast: GenericWrite on a user -> set a temporary SPN -> request and
+                # crack the ticket -> remove the SPN, automated. gMSADumper: read the
+                # msDS-ManagedPassword blob on a gMSA to recover its NT hash.
+                ("https://github.com/ShutdownRepo/targetedKerberoast.git", "/vapt/ad_windows/targetedKerberoast", [f"{PIP} -r requirements.txt"]),
+                ("https://github.com/micahvandeusen/gMSADumper.git", "/vapt/ad_windows/gMSADumper", None),
+                # noPac (CVE-2021-42278 + CVE-2021-42287): any domain user with
+                # MachineAccountQuota > 0 straight to Domain Admin. pyGPOAbuse: push a scheduled
+                # task or startup script through a GPO you have write access to.
+                ("https://github.com/Ridter/noPac.git", "/vapt/ad_windows/noPac", [f"{PIP} -r requirements.txt"]),
+                ("https://github.com/Hackndo/pyGPOAbuse.git", "/vapt/ad_windows/pyGPOAbuse", [f"{PIP} -r requirements.txt"]),
+                # sccmhunter: SCCM/MECM discovery, Network Access Account credential recovery, and
+                # site-takeover relay. The SCCM attack surface is otherwise uncovered here.
+                ("https://github.com/garrettfoster13/sccmhunter.git", "/vapt/ad_windows/sccmhunter", [f"{PIP} -r requirements.txt"]),
             ],
             "builders": [],
             "update_paths": [
@@ -1311,6 +1351,12 @@ def tool_categories():
                 # PetitPotam is a plain script: pull only, no rebuild. kerbrute is NOT here - it is
                 # a Go build and lives in go_tools so the pull and rebuild happen together.
                 "/vapt/ad_windows/PetitPotam",
+                # Coercion / roast / privesc / SCCM tooling added above, all plain scripts that run
+                # on the user-site impacket - pull only, no rebuild, so they belong here.
+                "/vapt/ad_windows/krbrelayx", "/vapt/ad_windows/DFSCoerce",
+                "/vapt/ad_windows/targetedKerberoast", "/vapt/ad_windows/gMSADumper",
+                "/vapt/ad_windows/noPac", "/vapt/ad_windows/pyGPOAbuse",
+                "/vapt/ad_windows/sccmhunter",
             ],
             "go_tools": [
                 # kerbrute: pull, and rebuild + reinstall to /usr/local/bin only when the pull
