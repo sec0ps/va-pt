@@ -1601,9 +1601,9 @@ def _parse_args(argv):
     p.add_argument("--no-msf-autostart", action="store_true",
                    help="attach to an already-running msfrpcd")
     p.add_argument("--nmap-path", default="nmap")
-    p.add_argument("--connect-on-start", action="store_true",
-                   help="connect to msfrpcd (and autostart it) at launch rather "
-                        "than when the console's Connect button is pressed")
+    p.add_argument("--no-autoconnect", action="store_true",
+                   help="do not autostart/connect msfrpcd at launch; wait for the "
+                        "console's Connect button instead")
     p.add_argument("--venv-dir", default=DEFAULT_VENV_DIR)
     p.add_argument("--no-venv", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -1630,10 +1630,6 @@ def main(argv=None):
     scfg = ScanConfig(nmap_path=args.nmap_path)
     APP = AppState(mcfg, scfg, args)
 
-    if args.connect_on_start:
-        ok, msg = APP.connect_engine()
-        logger.info("engine connect: %s", msg)
-
     def _heartbeat():
         while True:
             time.sleep(2.0)
@@ -1642,6 +1638,17 @@ def main(argv=None):
             except Exception:
                 pass
     threading.Thread(target=_heartbeat, name="heartbeat", daemon=True).start()
+
+    # Autostart + connect msfrpcd in the background so the page serves immediately
+    # and the engine comes up without a click. The dot flips green when the RPC
+    # handshake completes (first msfrpcd boot loads the whole framework, ~30-60s).
+    if not args.no_autoconnect:
+        def _autoconnect():
+            ok, msg = APP.connect_engine()
+            logger.info("engine autoconnect: %s", msg)
+            APP.tick()
+        threading.Thread(target=_autoconnect, name="autoconnect",
+                         daemon=True).start()
 
     # Resolve the bind address: an explicit --host wins; otherwise auto-detect,
     # preferring the Tailscale interface so the printed link just works.
