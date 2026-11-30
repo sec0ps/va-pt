@@ -1586,7 +1586,9 @@ def _parse_args(argv):
     p.add_argument("--msf-host", default="127.0.0.1")
     p.add_argument("--msf-port", type=int, default=55553)
     p.add_argument("--msf-pass", default=None, help="else MSF_RPC_PASS / config")
-    p.add_argument("--msf-user", default="msf")
+    p.add_argument("--msf-user", default=None,
+                   help="OS user to run an autostarted msfrpcd as "
+                        "(default: the sudo-invoking user; not the RPC login name)")
     ssl = p.add_mutually_exclusive_group()
     ssl.add_argument("--msf-ssl", dest="msf_ssl", action="store_true", default=True)
     ssl.add_argument("--no-msf-ssl", dest="msf_ssl", action="store_false")
@@ -1616,9 +1618,10 @@ def main(argv=None):
 
     _TOKEN = "" if args.no_token else (args.token or secrets.token_urlsafe(16))
 
+    # RPC login username stays the engine default ("msf" / MSF_RPC_USER); it is
+    # NOT the OS drop-user (args.msf_user), which goes only to resolve_run_as.
     mcfg = MsfConfig.from_env(host=args.msf_host, port=args.msf_port,
-                              password=args.msf_pass, ssl=args.msf_ssl,
-                              username=args.msf_user)
+                              password=args.msf_pass, ssl=args.msf_ssl)
     scfg = ScanConfig(nmap_path=args.nmap_path)
     APP = AppState(mcfg, scfg, args)
 
