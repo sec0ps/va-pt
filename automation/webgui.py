@@ -564,10 +564,15 @@ class Req:
 def _check_token(req):
     if not _TOKEN:
         return True
-    tok = (req.h.headers.get("X-Latchkey-Token")
-           or req.cookies.get("lk_token")
-           or req.arg("token"))
-    return tok == _TOKEN
+    # Any of header, cookie, or query may carry it - check each independently so
+    # a stale cookie from a prior run (the token is regenerated each launch)
+    # never masks a valid ?token in the URL.
+    for tok in (req.h.headers.get("X-Latchkey-Token"),
+                req.cookies.get("lk_token"),
+                req.arg("token")):
+        if tok == _TOKEN:
+            return True
+    return False
 
 
 def JSON(obj, status=200):
