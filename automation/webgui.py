@@ -615,8 +615,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._write_text(400, f"bad request: {e}")
             return
-        # token gate: everything except GET / (which handles its own token).
-        if req.path != "/" and not _check_token(req):
+        # token gate: everything except GET / (which handles its own token) and
+        # /static/* (public assets - css/js - that must load before the app can
+        # present the token cookie; they expose nothing sensitive).
+        if (req.path != "/" and not req.path.startswith("/static/")
+                and not _check_token(req)):
             self._write_text(401, "401 - token required")
             return
         fn, params = self._route(req)
@@ -682,16 +685,16 @@ class Handler(BaseHTTPRequestHandler):
 
 @route("GET", r"/")
 def r_index(req):
-    ok = _check_token(req)
+    if not _check_token(req):
+        return TEXT("401 - token required. Open the URL printed at startup "
+                    "(it carries ?token=...).", 401)
+    # Plant/refresh the cookie whenever the URL carried a valid token, so the
+    # app's same-origin fetch and EventSource calls authenticate without the
+    # token living in every request URL. This runs even when the query token
+    # already satisfied the check above - that is the common first-load case.
     set_cookie = None
-    if not ok:
-        tok = req.arg("token")
-        if tok and tok == _TOKEN:
-            ok = True
-            set_cookie = f"lk_token={tok}; HttpOnly; SameSite=Lax; Path=/"
-        else:
-            return TEXT("401 - token required. Open the URL printed at startup "
-                        "(it carries ?token=...).", 401)
+    if _TOKEN and req.arg("token") == _TOKEN:
+        set_cookie = f"lk_token={_TOKEN}; HttpOnly; SameSite=Lax; Path=/"
     try:
         with open(os.path.join(WEB_DIR, "index.html"), "rb") as f:
             body = f.read()
