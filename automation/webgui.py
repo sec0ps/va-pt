@@ -1486,6 +1486,79 @@ def _ip_sort_key(ip):
         return (1, ip)
 
 
+def _iface_ipv4s():
+    """[(iface, ipv4)] for every configured IPv4, loopback included. Parses
+    `ip -o -4 addr show`, falling back to `ifconfig`. Empty on failure."""
+    out = []
+    try:
+        r = subprocess.run(["ip", "-o", "-4", "addr", "show"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=5, text=True)
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) >= 4 and "inet" in p:
+                out.append((p[1], p[p.index("inet") + 1].split("/")[0]))
+        if out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        r = subprocess.run(["ifconfig"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=5, text=True)
+        cur = None
+        for line in r.stdout.splitlines():
+            if line and not line[0].isspace():
+                cur = line.split(":")[0].split()[0]
+            m = re.search(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", line)
+            if m and cur:
+                out.append((cur, m.group(1)))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def _detect_bind_ip():
+    """Pick the address to bind and advertise. Prefers the Tailscale address so
+    the printed link works from a laptop/tablet on the tailnet with no tunnel and
+    no LAN exposure; then the first non-loopback interface; then loopback.
+    Returns (ip, how) where how is 'tailscale', 'interface <name>', or 'loopback'.
+
+    Tailscale is detected authoritatively via the `tailscale` CLI (handles a node
+    whose tailnet address rides a normally-named interface, e.g. eth0), then by an
+    interface named tailscale*, then by an address in the 100.64.0.0/10 CGNAT range
+    Tailscale assigns."""
+    import ipaddress
+    import shutil
+    if shutil.which("tailscale"):
+        try:
+            r = subprocess.run(["tailscale", "ip", "-4"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=5, text=True)
+            for tok in r.stdout.split():
+                try:
+                    ipaddress.ip_address(tok.strip())
+                    return tok.strip(), "tailscale"
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+    pairs = [(i, a) for i, a in _iface_ipv4s() if not a.startswith("127.")]
+    for i, a in pairs:
+        if i.startswith("tailscale"):
+            return a, "tailscale"
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    for i, a in pairs:
+        try:
+            if ipaddress.ip_address(a) in cgnat:
+                return a, "tailscale"
+        except ValueError:
+            continue
+    if pairs:
+        return pairs[0][1], "interface " + pairs[0][0]
+    return "127.0.0.1", "loopback"
+
+
 # ===========================================================================
 # Entry point.
 # ===========================================================================
@@ -1495,9 +1568,11 @@ def _parse_args(argv):
         prog="latchkey-webgui",
         description="Browser control console for the Latchkey engine "
                     "(authorized use only)")
-    p.add_argument("--host", default="127.0.0.1",
-                   help="address to bind the web console (default 127.0.0.1; use "
-                        "an SSH port-forward to reach it remotely)")
+    p.add_argument("--host", default=None,
+                   help="address to bind the web console. Default auto: the "
+                        "Tailscale interface if present, else the first "
+                        "non-loopback interface, else 127.0.0.1. Pass an explicit "
+                        "address (e.g. 127.0.0.1 or 0.0.0.0) to override.")
     p.add_argument("--port", type=int, default=8777,
                    help="web console port (default 8777)")
     p.add_argument("--token", default="",
@@ -1557,17 +1632,27 @@ def main(argv=None):
                 pass
     threading.Thread(target=_heartbeat, name="heartbeat", daemon=True).start()
 
-    shown = args.host if args.host != "0.0.0.0" else "<this-host>"
-    url = f"http://{shown}:{args.port}/" + (f"?token={_TOKEN}" if _TOKEN else "")
+    # Resolve the bind address: an explicit --host wins; otherwise auto-detect,
+    # preferring the Tailscale interface so the printed link just works.
+    if args.host in (None, "", "auto"):
+        bind_host, how = _detect_bind_ip()
+    else:
+        bind_host, how = args.host, "explicit"
+    link_host = bind_host if bind_host != "0.0.0.0" else _detect_bind_ip()[0]
+    url = f"http://{link_host}:{args.port}/" + (f"?token={_TOKEN}" if _TOKEN else "")
     banner = f"\n  {TOOL} web console {VERSION}\n  open: {url}\n"
-    if args.host == "127.0.0.1":
-        banner += ("  (loopback bind; from a laptop/tablet run:  "
+    if how == "tailscale":
+        banner += "  (bound to the Tailscale interface; reachable from your tailnet only)\n"
+    elif how.startswith("interface"):
+        banner += f"  (bound to {how}; token-gated, plain HTTP — trusted networks only)\n"
+    elif bind_host == "127.0.0.1" or how == "loopback":
+        banner += ("  (loopback only; remote via  "
                    f"ssh -L {args.port}:127.0.0.1:{args.port} user@thisbox )\n")
-    elif not _TOKEN:
-        banner += "  WARNING: bound off-loopback with no token gate.\n"
+    if not _TOKEN and bind_host != "127.0.0.1":
+        banner += "  WARNING: reachable off-loopback with no token gate.\n"
     print(banner, file=sys.stderr)
 
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd = ThreadingHTTPServer((bind_host, args.port), Handler)
     httpd.daemon_threads = True
     try:
         httpd.serve_forever()
