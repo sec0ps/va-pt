@@ -1,0 +1,508 @@
+/* =============================================================================
+   Latchkey Engine web console - app.js
+   Red Cell Security, LLC - MIT License
+   Vanilla JS single-page app. Talks to webgui.py over fetch + Server-Sent
+   Events. The session cookie carries the token, so fetch/EventSource are
+   same-origin and need no extra header.
+   ========================================================================== */
+"use strict";
+
+const S = {
+  selectedIp: null,
+  selectedModule: null,     // {fullname, type}
+  moduleInfo: null,         // cached /api/module/info
+  hosts: [],
+  consoleSid: null,
+  consoleType: "",
+  consoleTimer: null,
+  refreshTimer: null,
+  lastRefresh: 0,
+};
+
+/* ---- fetch helpers ---- */
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+  let body = null;
+  try { body = await r.json(); } catch (e) { body = null; }
+  if (!r.ok) {
+    const msg = (body && (body.error || body.message)) || (r.status + " " + r.statusText);
+    throw new Error(msg);
+  }
+  return body;
+}
+const post = (p, data) => api(p, { method: "POST", body: JSON.stringify(data || {}) });
+const get = (p) => api(p);
+
+function toast(msg, kind) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.className = "toast " + (kind || "");
+  setTimeout(() => { t.className = "toast hidden"; }, kind === "err" ? 6000 : 3500);
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const clock = (ts) => { const d = new Date(ts * 1000); return d.toTimeString().slice(0, 8); };
+
+/* ====================================================================== */
+/* live stream                                                            */
+/* ====================================================================== */
+function startStream() {
+  const es = new EventSource("/api/stream");
+  es.addEventListener("tick", scheduleRefresh);
+  es.addEventListener("activity", (e) => {
+    try { appendFeed(JSON.parse(e.data)); } catch (x) {}
+    scheduleRefresh();
+  });
+  es.addEventListener("ping", () => {});
+  es.onerror = () => { /* browser auto-reconnects */ };
+}
+
+function scheduleRefresh() {
+  const now = Date.now();
+  if (now - S.lastRefresh > 700) { S.lastRefresh = now; refreshAll(); return; }
+  if (S.refreshTimer) return;
+  S.refreshTimer = setTimeout(() => { S.refreshTimer = null; S.lastRefresh = Date.now(); refreshAll(); }, 700);
+}
+
+async function refreshAll() {
+  try {
+    const st = await get("/api/status");
+    renderStatus(st);
+  } catch (e) {}
+  try {
+    const h = await get("/api/hosts");
+    S.hosts = h.hosts;
+    renderHosts(h.hosts, h.stats);
+    if (S.selectedIp) renderDetail(S.hosts.find(x => x.ip === S.selectedIp));
+  } catch (e) {}
+  try { renderSessions((await get("/api/sessions")).sessions || []); } catch (e) {}
+  try { renderJobs((await get("/api/jobs")).jobs || []); } catch (e) {}
+}
+
+/* ====================================================================== */
+/* top bar                                                                */
+/* ====================================================================== */
+function renderStatus(st) {
+  document.getElementById("ver").textContent = st.version || "";
+  const dot = document.getElementById("engineDot");
+  dot.className = "dot " + (st.connected ? "on" : (st.engine_error ? "err" : ""));
+  document.getElementById("btnConnect").textContent = st.connected ? "Connected" : "Connect engine";
+  document.getElementById("btnConnect").disabled = st.connected;
+  document.getElementById("msfAddr").textContent = st.msf.host + ":" + st.msf.port;
+  document.getElementById("sessCount").textContent = st.msf.live_sessions;
+  const fw = st.firewall || {};
+  document.getElementById("fwState").textContent =
+    fw.backend === "none" ? "none" : (fw.disabled ? "disabled" : (fw.backend || "-"));
+  document.getElementById("phase").textContent = (st.stats && st.stats.phase) || "-";
+  // autopwn buttons
+  document.getElementById("btnAutopwn").disabled = !st.connected || st.autopwn_running;
+  document.getElementById("btnAutopwnStop").disabled = !st.autopwn_running;
+  renderCounts(st.stats || {});
+  if (st.engine_error && !st.connected) toastOnce(st.engine_error);
+}
+let _lastErr = "";
+function toastOnce(msg) { if (msg !== _lastErr) { _lastErr = msg; toast(msg, "err"); } }
+
+function renderCounts(s) {
+  const segs = [
+    ["live", s.live, "ok"], ["down", s.down, ""], ["scan", s.scanning, "info"],
+    ["atk", s.attacking, "amber"], ["pwn", s.compromised, "ok"],
+    ["sess", s.sessions, "info"], ["cred", s.credentials, "amber"],
+    ["acc", s.access, "accent"], ["cve", s.cves, ""],
+  ];
+  document.getElementById("counts").innerHTML = segs.map(([l, v]) =>
+    `<span class="seg"><label>${l}</label><b>${v == null ? 0 : v}</b></span>`).join("");
+}
+
+/* ====================================================================== */
+/* hosts                                                                  */
+/* ====================================================================== */
+const OS_GLYPH = (os) => {
+  os = (os || "").toLowerCase();
+  if (os.includes("windows")) return "⊞";
+  if (os.includes("linux")) return "🐧";
+  if (os.includes("bsd") || os.includes("osx") || os.includes("mac")) return "";
+  if (os.includes("solaris") || os.includes("aix")) return "☼";
+  return "▣";
+};
+function renderHosts(hosts, stats) {
+  document.getElementById("hostCount").textContent =
+    hosts.length ? `${hosts.length} (${(stats && stats.compromised) || 0} pwn)` : "";
+  const list = document.getElementById("hostList");
+  list.innerHTML = hosts.map(h => {
+    const badges = [`<span class="chip state-${h.state}">${h.state}</span>`,
+      `<span class="chip port">${h.open_ports}p</span>`];
+    if (h.session_count) badges.push(`<span class="chip sess">${h.session_count} sess</span>`);
+    if (h.credential_count) badges.push(`<span class="chip cred">${h.credential_count} cred</span>`);
+    if (h.access_count) badges.push(`<span class="chip acc">${h.access_count} acc</span>`);
+    return `<div class="host ${h.ip === S.selectedIp ? "sel" : ""}" data-ip="${esc(h.ip)}">
+      <span class="os">${OS_GLYPH(h.os_match)}</span>
+      <div class="hmain">
+        <div class="hip">${esc(h.ip)}</div>
+        ${h.hostname ? `<div class="hname">${esc(h.hostname)}</div>` : ""}
+        <div class="hbadges">${badges.join("")}</div>
+      </div></div>`;
+  }).join("") || `<p class="muted pad">No hosts yet.</p>`;
+  list.querySelectorAll(".host").forEach(el =>
+    el.onclick = () => selectHost(el.dataset.ip));
+}
+
+function selectHost(ip) {
+  S.selectedIp = ip;
+  document.getElementById("btnFindAttacks").disabled = false;
+  document.querySelectorAll(".host").forEach(el =>
+    el.classList.toggle("sel", el.dataset.ip === ip));
+  renderDetail(S.hosts.find(h => h.ip === ip));
+}
+
+/* ====================================================================== */
+/* host detail                                                            */
+/* ====================================================================== */
+function renderDetail(h) {
+  document.getElementById("detailIp").textContent = h ? h.ip : "";
+  const body = document.getElementById("detailBody");
+  if (!h) { body.innerHTML = `<p class="muted pad">Select a host.</p>`; return; }
+
+  let html = `<div class="detail-head">
+    <span class="ip">${esc(h.ip)}</span>
+    <span class="chip state-${h.state}" style="margin-left:8px">${h.state}</span>
+    <div class="meta">${esc(h.hostname || "")}${h.os_match ? " · " + esc(h.os_match) : ""}
+      ${h.last_op ? " · " + esc(h.last_op) : ""}</div></div>`;
+
+  // services
+  html += `<div class="sect"><h4>Services (${h.services.length})</h4><table>
+    <tr><th>port</th><th>svc</th><th>product / version</th><th>cve</th><th></th></tr>`;
+  for (const s of h.services) {
+    html += `<tr class="svc"><td class="mono">${s.port}/${esc(s.protocol)}</td>
+      <td>${esc(s.name || "-")}</td>
+      <td>${esc((s.product || "") + " " + (s.version || "")).trim() || "-"}</td>
+      <td>${s.cve_count ? `<span class="cvecount">${s.cve_count}${s.exploit_cves ? "/" + s.exploit_cves : ""}</span>` : "-"}</td>
+      <td><button class="btn xs" onclick="bruteSvc('${esc(h.ip)}',${s.port},'${esc(s.name)}')">brute</button></td>
+    </tr>`;
+  }
+  html += `</table></div>`;
+
+  // candidates (suggested attacks)
+  html += `<div class="sect"><h4>Suggested attacks (${h.candidates.length})</h4>`;
+  if (!h.candidates.length) {
+    html += `<p class="muted">none yet — hit “find attacks”.</p>`;
+  } else {
+    for (const c of h.candidates) {
+      const fs = c.fire_status ? `<span class="fs fs-${c.fire_status}" title="${esc(c.fire_detail)}">${c.fire_status}</span>` : "";
+      html += `<div class="cand">
+        <span class="cmod src-${c.source}" title="${esc(c.source)}${c.cve_id ? " · " + esc(c.cve_id) : ""}">${esc(c.module)}</span>
+        <span class="crank">${esc(c.rank || c.source)}</span>${fs}
+        <button class="btn xs" onclick="quickFire('${esc(h.ip)}','${esc(c.module)}',${c.port || 0},'${esc(c.rank)}')">fire</button>
+      </div>`;
+    }
+  }
+  html += `</div>`;
+
+  // findings
+  const findings = [];
+  for (const s of h.sessions) findings.push(`<div class="finding"><span class="k k-session">session</span>
+    <span class="linklike" onclick="openConsole('${esc(s.session_id)}')">#${esc(s.session_id)}</span>
+    ${esc(s.module)} ${esc(s.payload)}</div>`);
+  for (const a of h.access) findings.push(`<div class="finding"><span class="k k-access">access</span>
+    ${esc(a.module)} — ${esc(a.proof)}</div>`);
+  for (const c of h.credentials) findings.push(`<div class="finding"><span class="k k-cred">cred</span>
+    ${esc(c.service || "")}:${c.port} ${esc(c.username)}:${esc(c.password || "(blank)")}</div>`);
+  if (findings.length) html += `<div class="sect"><h4>Findings</h4>${findings.join("")}</div>`;
+
+  body.innerHTML = html;
+}
+
+/* ====================================================================== */
+/* scan / autopwn                                                         */
+/* ====================================================================== */
+async function doScan() {
+  const scope = document.getElementById("scanScope").value.trim();
+  if (!scope) return toast("enter a scope", "err");
+  try {
+    const r = await post("/api/scan", { scope, full_ports: document.getElementById("scanFull").checked });
+    toast(`scanning ${r.targets} host(s)…`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+async function doAutopwn() {
+  const scope = document.getElementById("apScope").value.trim();
+  if (!scope) return toast("enter a scope", "err");
+  if (!confirm(`Launch autopwn against:\n${scope}\n\nThis fires exploits automatically. Authorized targets only.`)) return;
+  try {
+    const r = await post("/api/autopwn/start", {
+      scope,
+      min_rank: document.getElementById("apRank").value,
+      stop_at_first_session: document.getElementById("apStopFirst").checked,
+      full_ports: document.getElementById("apFull").checked,
+    });
+    toast(`autopwn launched on ${r.targets} host(s)`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+async function stopAutopwn() {
+  try { const r = await post("/api/autopwn/stop"); toast(r.message || "stop requested"); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+/* ====================================================================== */
+/* modules                                                                */
+/* ====================================================================== */
+async function searchModules() {
+  const q = document.getElementById("modSearch").value.trim();
+  if (!q) return;
+  const box = document.getElementById("modResults");
+  box.innerHTML = `<p class="muted pad">searching…</p>`;
+  try {
+    const r = await get("/api/modules/search?q=" + encodeURIComponent(q));
+    if (!r.results.length) { box.innerHTML = `<p class="muted pad">no modules.</p>`; return; }
+    box.innerHTML = r.results.map(m => `<div class="modrow" data-m="${esc(m.fullname)}">
+      <span class="mt mt-${m.type}">${m.type.slice(0, 4)}</span>
+      <span class="mf">${esc(m.fullname)}</span>
+      <span class="mn">${esc(m.name)}${m.rank ? " · " + esc(m.rank) : ""}${m.cve && m.cve.length ? " · " + esc(m.cve.join(" ")) : ""}</span>
+    </div>`).join("");
+    box.querySelectorAll(".modrow").forEach(el =>
+      el.onclick = () => { box.querySelectorAll(".modrow").forEach(x => x.classList.remove("sel"));
+        el.classList.add("sel"); loadModule(el.dataset.m); });
+  } catch (e) { box.innerHTML = `<p class="muted pad">${esc(e.message)}</p>`; }
+}
+
+async function loadModule(fullname) {
+  const d = document.getElementById("modDetail");
+  d.innerHTML = `<p class="muted">loading ${esc(fullname)}…</p>`;
+  try {
+    const info = await get("/api/module/info?fullname=" + encodeURIComponent(fullname));
+    S.selectedModule = { fullname: info.fullname, type: info.type };
+    S.moduleInfo = info;
+    let html = `<div class="mf mono">${esc(info.fullname)}</div>`;
+    if (info.name) html += `<div><b>${esc(info.name)}</b> ${info.rank ? "· " + esc(info.rank) : ""}</div>`;
+    if (info.references && info.references.length)
+      html += `<div class="muted" style="font-size:11px">${esc(info.references.join("  "))}</div>`;
+    if (info.description) html += `<div class="desc">${esc(info.description)}</div>`;
+    html += `<button class="btn accent sm" onclick="openFireDialog()">Fire at ${S.selectedIp ? esc(S.selectedIp) : "host…"}</button>`;
+    d.innerHTML = html;
+  } catch (e) { d.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+}
+
+/* ====================================================================== */
+/* fire                                                                   */
+/* ====================================================================== */
+async function quickFire(ip, module, port, rank) {
+  try {
+    await post("/api/fire", { ip, module, port, rank });
+    toast(`firing ${module.split("/").pop()} @ ${ip}:${port}…`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function openFireDialog() {
+  if (!S.selectedModule) return;
+  if (!S.selectedIp) return toast("select a host first", "err");
+  const info = S.moduleInfo || {};
+  const host = S.hosts.find(h => h.ip === S.selectedIp);
+  const ports = host ? host.services.map(s => s.port) : [];
+  document.getElementById("fireTitle").textContent = "Fire " + S.selectedModule.fullname;
+  let html = `<div class="fld"><label>target host</label>
+    <input id="f_ip" type="text" value="${esc(S.selectedIp)}"></div>`;
+  html += `<div class="fld"><label>port (RPORT)</label>`;
+  if (ports.length) {
+    html += `<select id="f_port">${ports.map(p => `<option value="${p}">${p}</option>`).join("")}
+      <option value="0">(module default)</option></select>`;
+  } else {
+    html += `<input id="f_port" type="text" placeholder="port" value="0">`;
+  }
+  html += `</div>`;
+
+  if (S.selectedModule.type === "exploit") {
+    const pls = info.payloads || [];
+    html += `<div class="fld"><label>payload</label><select id="f_payload">
+      <option value="">(auto — engine picks best reverse shell)</option>
+      ${pls.map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}</select></div>`;
+    if (info.targets && Object.keys(info.targets).length) {
+      html += `<div class="fld"><label>TARGET</label><select id="f_target">
+        <option value="">(auto)</option>
+        ${Object.entries(info.targets).map(([i, n]) => `<option value="${i}">${i}: ${esc(n)}</option>`).join("")}
+        </select></div>`;
+    }
+  }
+  // required / notable options (skip the ones we set automatically)
+  const auto = new Set(["RHOSTS", "RHOST", "RPORT", "LHOST", "LPORT", "SRVHOST"]);
+  const opts = (info.options || []).filter(o => !auto.has(o.name) && (o.required || o.name.match(/^(USERNAME|PASSWORD|TARGETURI|URI|PATH|USER_FILE|PASS_FILE)$/i)));
+  if (opts.length) {
+    html += `<div class="fld"><label>options</label></div>`;
+    for (const o of opts) {
+      const val = o.default == null ? "" : o.default;
+      html += `<div class="opt"><label class="${o.required ? "req" : ""}" title="${esc(o.desc)}">${esc(o.name)}</label>
+        <input data-opt="${esc(o.name)}" type="text" value="${esc(val)}" placeholder="${o.required ? "required" : esc(o.desc)}"></div>`;
+    }
+  }
+  document.getElementById("fireBody").innerHTML = html;
+  showModal("fireModal");
+}
+
+async function submitFire() {
+  const ip = (document.getElementById("f_ip").value || "").trim();
+  const port = parseInt(document.getElementById("f_port").value || "0", 10) || 0;
+  const payloadEl = document.getElementById("f_payload");
+  const payload = payloadEl ? payloadEl.value : "";
+  const options = {};
+  document.querySelectorAll("#fireBody [data-opt]").forEach(el => {
+    if (el.value !== "") options[el.dataset.opt] = el.value;
+  });
+  const tEl = document.getElementById("f_target");
+  if (tEl && tEl.value !== "") options.TARGET = tEl.value;
+  try {
+    await post("/api/fire", { ip, module: S.selectedModule.fullname, port, payload, options });
+    hideModal("fireModal");
+    toast(`firing ${S.selectedModule.fullname.split("/").pop()} @ ${ip}:${port}…`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function bruteSvc(ip, port, service) {
+  try {
+    await post("/api/brute", { ip, port, service });
+    toast(`brute ${service || port} @ ${ip}…`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/* ====================================================================== */
+/* sessions + console                                                     */
+/* ====================================================================== */
+function renderSessions(sessions) {
+  document.getElementById("sessTabN").textContent = sessions.length;
+  const b = document.getElementById("sessionsBody");
+  if (!sessions.length) { b.innerHTML = `<p class="muted">no open sessions.</p>`; return; }
+  b.innerHTML = `<table><tr><th>id</th><th>type</th><th>host</th><th>module</th><th>payload</th><th></th></tr>` +
+    sessions.map(s => `<tr><td class="mono">${esc(s.session_id)}</td><td>${esc(s.type)}</td>
+      <td class="mono">${esc(s.ip)}</td><td class="mono" style="font-size:11px">${esc(s.module)}</td>
+      <td class="mono" style="font-size:11px">${esc(s.payload)}</td>
+      <td><button class="btn xs" onclick="openConsole('${esc(s.session_id)}')">console</button>
+          <button class="btn xs danger" onclick="killSession('${esc(s.session_id)}')">kill</button></td></tr>`).join("") +
+    `</table>`;
+}
+
+async function openConsole(sid) {
+  S.consoleSid = sid;
+  document.getElementById("consoleTitle").textContent = "session #" + sid;
+  document.getElementById("consoleOut").textContent = "";
+  showModal("consoleModal");
+  document.getElementById("consoleCmd").focus();
+  await readConsole();
+  // poll for shell output (meterpreter is request/response, no async output)
+  if (S.consoleTimer) clearInterval(S.consoleTimer);
+  S.consoleTimer = setInterval(() => {
+    if (S.consoleType && S.consoleType !== "meterpreter") readConsole();
+  }, 1500);
+}
+function closeConsole() {
+  if (S.consoleTimer) { clearInterval(S.consoleTimer); S.consoleTimer = null; }
+  S.consoleSid = null;
+  hideModal("consoleModal");
+}
+async function readConsole() {
+  if (!S.consoleSid) return;
+  try {
+    const r = await post(`/api/session/${S.consoleSid}/read`);
+    S.consoleType = r.type || S.consoleType;
+    if (r.data) appendConsole(r.data);
+  } catch (e) { /* type may be non-interactive */ appendConsole("\n[" + e.message + "]\n"); closeConsole(); }
+}
+async function sendConsole() {
+  const inp = document.getElementById("consoleCmd");
+  const cmd = inp.value;
+  if (!S.consoleSid || cmd === "") return;
+  inp.value = "";
+  appendConsole("> " + cmd + "\n");
+  try {
+    const r = await post(`/api/session/${S.consoleSid}/write`, { cmd });
+    S.consoleType = r.type || S.consoleType;
+    if (r.data) appendConsole(r.data);
+  } catch (e) { appendConsole("[" + e.message + "]\n"); }
+}
+function appendConsole(txt) {
+  const out = document.getElementById("consoleOut");
+  out.textContent += txt;
+  out.scrollTop = out.scrollHeight;
+}
+async function killSession(sid) {
+  if (!confirm("Kill session #" + sid + "?")) return;
+  try { await post(`/api/session/${sid}/stop`); toast("session " + sid + " killed"); if (S.consoleSid === sid) closeConsole(); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+/* ====================================================================== */
+/* jobs + feed                                                            */
+/* ====================================================================== */
+function renderJobs(jobs) {
+  const b = document.getElementById("jobsBody");
+  if (!jobs.length) { b.innerHTML = `<p class="muted">no jobs yet.</p>`; return; }
+  b.innerHTML = `<table><tr><th>#</th><th>kind</th><th>label</th><th>state</th><th>detail</th></tr>` +
+    jobs.map(j => `<tr><td>${j.id}</td><td>${esc(j.kind)}</td><td>${esc(j.label)}</td>
+      <td><span class="fs fs-${j.state === "done" ? "session" : (j.state === "error" ? "error" : "deferred")}">${esc(j.state)}</span></td>
+      <td>${esc(j.detail)}</td></tr>`).join("") + `</table>`;
+}
+
+const FEED_MAX = 300;
+function appendFeed(ev) {
+  const feed = document.getElementById("feed");
+  const line = document.createElement("div");
+  line.innerHTML = `<span class="t">${clock(ev.ts)}</span><span class="${esc(ev.source)}">${esc(ev.text)}</span>`;
+  feed.appendChild(line);
+  while (feed.childNodes.length > FEED_MAX) feed.removeChild(feed.firstChild);
+  feed.scrollTop = feed.scrollHeight;
+}
+async function loadFeed() {
+  try {
+    const r = await get("/api/activity");
+    const feed = document.getElementById("feed");
+    feed.innerHTML = "";
+    (r.activity || []).forEach(appendFeed);
+  } catch (e) {}
+}
+
+/* ====================================================================== */
+/* modal + tabs + wiring                                                  */
+/* ====================================================================== */
+function showModal(id) { document.getElementById(id).classList.remove("hidden"); }
+function hideModal(id) { document.getElementById(id).classList.add("hidden"); }
+
+function wire() {
+  document.getElementById("btnConnect").onclick = async () => {
+    try { const r = await post("/api/engine/connect"); toast(r.message, r.ok ? "ok" : "err"); refreshAll(); }
+    catch (e) { toast(e.message, "err"); }
+  };
+  document.getElementById("btnFw").onclick = async () => {
+    const st = await get("/api/status");
+    const action = st.firewall && st.firewall.disabled ? "restore" : "disable";
+    if (action === "disable" && !confirm("Disable the host firewall? Needed for reverse-payload callbacks; restored on demand.")) return;
+    try { await post("/api/firewall/" + action); toast("firewall " + action + "d", "ok"); refreshAll(); }
+    catch (e) { toast(e.message, "err"); }
+  };
+  document.getElementById("btnScan").onclick = doScan;
+  document.getElementById("scanScope").onkeydown = (e) => { if (e.key === "Enter") doScan(); };
+  document.getElementById("btnAutopwn").onclick = doAutopwn;
+  document.getElementById("btnAutopwnStop").onclick = stopAutopwn;
+  document.getElementById("btnModSearch").onclick = searchModules;
+  document.getElementById("modSearch").onkeydown = (e) => { if (e.key === "Enter") searchModules(); };
+  document.getElementById("btnFindAttacks").onclick = async () => {
+    if (!S.selectedIp) return;
+    try { await post(`/api/host/${S.selectedIp}/analyze`); toast("finding attacks…", "ok"); }
+    catch (e) { toast(e.message, "err"); }
+  };
+  document.getElementById("fireClose").onclick = () => hideModal("fireModal");
+  document.getElementById("fireCancel").onclick = () => hideModal("fireModal");
+  document.getElementById("fireGo").onclick = submitFire;
+  document.getElementById("consoleClose").onclick = closeConsole;
+  document.getElementById("consoleStop").onclick = () => { if (S.consoleSid) killSession(S.consoleSid); };
+  document.getElementById("consoleCmd").onkeydown = (e) => { if (e.key === "Enter") sendConsole(); };
+  document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+    document.querySelectorAll(".tabpane").forEach(x => x.classList.remove("active"));
+    t.classList.add("active");
+    document.getElementById("tab-" + t.dataset.tab).classList.add("active");
+  });
+}
+
+// expose inline-handler functions
+Object.assign(window, { quickFire, bruteSvc, openConsole, killSession, openFireDialog });
+
+wire();
+loadFeed();
+refreshAll();
+startStream();

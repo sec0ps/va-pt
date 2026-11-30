@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<!--
+  Latchkey Engine - web console (Armitage-style front end)
+  Red Cell Security, LLC  -  MIT License
+  Served by webgui.py. Single-page app, vanilla JS, no build step.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Latchkey Console</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">
+    <span class="logo">◆</span>
+    <span class="name">LATCHKEY</span>
+    <span class="ver" id="ver"></span>
+  </div>
+  <div class="topstat">
+    <span class="dot" id="engineDot"></span>
+    <button id="btnConnect" class="btn sm">Connect engine</button>
+    <span class="kv"><label>msfrpcd</label><b id="msfAddr">-</b></span>
+    <span class="kv"><label>firewall</label><b id="fwState">-</b>
+      <button id="btnFw" class="btn xs">toggle</button></span>
+    <span class="kv"><label>sessions</label><b id="sessCount">0</b></span>
+    <span class="kv"><label>phase</label><b id="phase">-</b></span>
+  </div>
+  <div class="counts" id="counts"></div>
+</header>
+
+<section id="controls">
+  <div class="ctl">
+    <h3>Scan</h3>
+    <div class="row">
+      <input id="scanScope" type="text" placeholder="10.0.0.0/24, host, a-b range">
+      <label class="chk"><input type="checkbox" id="scanFull"> all ports</label>
+      <button id="btnScan" class="btn">Scan</button>
+    </div>
+  </div>
+  <div class="ctl">
+    <h3>Autopwn</h3>
+    <div class="row">
+      <input id="apScope" type="text" placeholder="scope to auto-exploit">
+      <select id="apRank" title="minimum module rank">
+        <option value="great">great+</option>
+        <option value="good" selected>good+</option>
+        <option value="excellent">excellent</option>
+        <option value="normal">normal+</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="apStopFirst"> stop@1st</label>
+      <label class="chk"><input type="checkbox" id="apFull" checked> all ports</label>
+      <button id="btnAutopwn" class="btn accent">Launch</button>
+      <button id="btnAutopwnStop" class="btn danger" disabled>Stop</button>
+    </div>
+  </div>
+</section>
+
+<main id="grid">
+  <!-- HOSTS -->
+  <section id="hostsPane" class="pane">
+    <div class="pane-h">Hosts <span class="muted" id="hostCount"></span></div>
+    <div id="hostList" class="hostlist"></div>
+  </section>
+
+  <!-- HOST DETAIL -->
+  <section id="detailPane" class="pane">
+    <div class="pane-h">Host <span class="muted" id="detailIp"></span>
+      <button id="btnFindAttacks" class="btn xs" disabled>find attacks</button>
+    </div>
+    <div id="detailBody" class="detail-body">
+      <p class="muted pad">Select a host, or run a scan.</p>
+    </div>
+  </section>
+
+  <!-- MODULE BROWSER -->
+  <section id="modPane" class="pane">
+    <div class="pane-h">Modules</div>
+    <div class="row pad">
+      <input id="modSearch" type="text" placeholder="search: vsftpd, ms17-010, CVE-2017-0144, tomcat...">
+      <button id="btnModSearch" class="btn sm">Search</button>
+    </div>
+    <div id="modResults" class="modresults"></div>
+    <div id="modDetail" class="moddetail"></div>
+  </section>
+</main>
+
+<section id="bottom">
+  <div class="tabs">
+    <button class="tab active" data-tab="feed">Activity</button>
+    <button class="tab" data-tab="sessions">Sessions <span id="sessTabN" class="badge">0</span></button>
+    <button class="tab" data-tab="jobs">Jobs</button>
+  </div>
+  <div id="tab-feed" class="tabpane active"><div id="feed" class="feed"></div></div>
+  <div id="tab-sessions" class="tabpane"><div id="sessionsBody"></div></div>
+  <div id="tab-jobs" class="tabpane"><div id="jobsBody"></div></div>
+</section>
+
+<!-- fire dialog -->
+<div id="fireModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-h"><span id="fireTitle">Fire module</span>
+      <button class="x" id="fireClose">×</button></div>
+    <div id="fireBody" class="modal-body"></div>
+    <div class="modal-f">
+      <button id="fireGo" class="btn accent">Fire</button>
+      <button id="fireCancel" class="btn">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- session console -->
+<div id="consoleModal" class="modal hidden">
+  <div class="modal-card wide">
+    <div class="modal-h"><span id="consoleTitle">session</span>
+      <span class="grow"></span>
+      <button id="consoleStop" class="btn danger xs">kill session</button>
+      <button class="x" id="consoleClose">×</button></div>
+    <pre id="consoleOut" class="console-out"></pre>
+    <div class="console-in">
+      <span class="prompt">&gt;</span>
+      <input id="consoleCmd" type="text" autocomplete="off"
+             placeholder="command (shell / meterpreter) — Enter to send">
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
