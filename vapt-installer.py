@@ -42,6 +42,7 @@ import re
 import glob
 import json
 import datetime
+import shlex
 
 LOG_PATH = "/vapt/install_failures.log"
 MANIFEST_PATH = "/vapt/.install_manifest.json"
@@ -50,8 +51,9 @@ MANIFEST_PATH = "/vapt/.install_manifest.json"
 # .ruby-version moves ahead of whatever rbenv has installed, which breaks every Ruby
 # entry point until the new one is compiled, so the toolkit picks the version and
 # writes it into the framework tree. Bump this one line when the framework needs a
-# newer Ruby, then re-run the installer.
-RUBY_VERSION = "3.3.13"
+# newer Ruby, then run Update Toolsets (or the installer): both compile the new Ruby,
+# re-pin the framework tree, and re-bundle its gems.
+RUBY_VERSION = "3.4.13"
 
 FAILED_PACKAGES = []
 
@@ -99,7 +101,10 @@ def apt_install(packages):
 def pip_install(packages):
     """Install pip packages one at a time, continuing past any failure."""
     for pkg in packages:
-        install_one("pip", f"{PIP} {pkg}", pkg)
+        # Quoted: an unquoted "ldap3>=2.9.1" under shell=True is a redirect, so pip
+        # installs bare "ldap3" (a no-op when any ldap3 exists) and stdout lands in a
+        # file named "=2.9.1" in the cwd.
+        install_one("pip", f"{PIP} {shlex.quote(pkg)}", pkg)
 
 def print_failure_summary():
     """Print a consolidated list of everything that failed to install."""
@@ -182,16 +187,39 @@ def filter_uninstalled_apt(packages):
             installed.add(parts[0])
     return [pkg for pkg in packages if pkg not in installed]
 
+def _pep503(name):
+    """PEP 503 normalized project name: case-folded, runs of -_. collapsed to '-'."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+def _ver_tuple(version):
+    """Leading numeric release segment of a version string as an int tuple
+    ('2.9.1' -> (2, 9, 1), '3.0.0rc1' -> (3, 0, 0)). Empty tuple if none."""
+    m = re.match(r"\d+(?:\.\d+)*", version.strip())
+    return tuple(int(p) for p in m.group(0).split(".")) if m else ()
+
 def filter_uninstalled_pip(packages):
-    """Return only the pip packages not already installed (PEP 503 normalized)."""
+    """Return the pip requirements not already satisfied. A bare name is satisfied by
+    any installed version (PEP 503 normalized). A 'name>=X.Y' floor is satisfied only
+    when the installed copy meets it, so a pinned floor upgrades a stale copy once and
+    is skipped afterward instead of re-running pip every pass. Any other specifier is
+    passed through for pip to decide. When the same project is installed in more than
+    one site dir, the first on sys.path wins - the copy that actually imports."""
     import importlib.metadata
-    installed = {
-        re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
-        for dist in importlib.metadata.distributions()
-        if dist.metadata["Name"]
-    }
-    return [pkg for pkg in packages
-            if re.sub(r"[-_.]+", "-", pkg).lower() not in installed]
+    installed = {}
+    for dist in importlib.metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            installed.setdefault(_pep503(name), dist.version)
+    missing = []
+    for req in packages:
+        m = re.fullmatch(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:>=\s*([0-9][0-9.]*))?\s*", req)
+        if not m:
+            missing.append(req)
+            continue
+        have = installed.get(_pep503(m.group(1)))
+        if have is None or (m.group(2) and _ver_tuple(have) < _ver_tuple(m.group(2))):
+            missing.append(req)
+    return missing
 
 def filter_uninstalled_cpan(modules):
     """Return only the Perl modules that don't already load."""
@@ -204,6 +232,41 @@ def filter_uninstalled_cpan(modules):
         if result.returncode != 0:
             missing.append(module)
     return missing
+
+def pipx_installed():
+    """Return the PEP 503 normalized names of every package pipx manages (venv name
+    and main package name both, so 'bloodyAD' vs 'bloodyad' and git/path installs like
+    NetExec and pacu all match). Empty set if pipx is absent or unreadable, which makes
+    callers install everything - the safe direction."""
+    res = subprocess.run("pipx list --json", shell=True, capture_output=True, text=True)
+    if res.returncode == 0:
+        try:
+            names = set()
+            for venv, meta in json.loads(res.stdout).get("venvs", {}).items():
+                names.add(_pep503(venv))
+                pkg = (meta.get("metadata", {}).get("main_package", {}) or {}).get("package")
+                if pkg:
+                    names.add(_pep503(pkg))
+            return names
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    # Older pipx without --json: plain listing carries "package <name> <ver>" lines.
+    res = subprocess.run("pipx list", shell=True, capture_output=True, text=True)
+    return {_pep503(n) for n in re.findall(r"^\s*package (\S+)", res.stdout, re.M)}
+
+def pipx_install(packages, force=False):
+    """Install only the pipx packages pipx does not already manage, fail-soft. Present
+    ones are skipped outright; `pipx upgrade-all` on the update pass keeps them current.
+    force=True applies only to packages actually being installed here, where it lets the
+    new venv claim console scripts over a stale pip-installed copy in ~/.local/bin."""
+    have = pipx_installed()
+    missing = [p for p in packages if _pep503(p) not in have]
+    present = [p for p in packages if p not in missing]
+    if present:
+        print(f"  pipx already has: {', '.join(present)} (skipping)")
+    flag = " --force" if force else ""
+    for pkg in missing:
+        install_one("pipx", f"pipx install{flag} {pkg}", pkg)
 
 def display_logo():
     RED = "\033[91m"
@@ -435,7 +498,7 @@ def install_ruby():
     ruby_check = subprocess.run("ruby -v", shell=True, capture_output=True, text=True)
     if ruby_check.returncode == 0 and RUBY_VERSION in ruby_check.stdout:
         print(f"Ruby {RUBY_VERSION} already installed and active, skipping.")
-        return
+        return True
 
     rbenv_root = os.path.expanduser("~/.rbenv")
     rbenv_bin = f"{rbenv_root}/bin/rbenv"
@@ -464,6 +527,8 @@ def install_ruby():
     if not os.path.exists(f"{ruby_build_dir}/share/ruby-build/{RUBY_VERSION}"):
         print(f"  ERROR: ruby-build has no {RUBY_VERSION} definition even after "
               f"update. Confirm the ruby-build git pull succeeded (see {LOG_PATH}).")
+        FAILED_PACKAGES.append(f"ruby: {RUBY_VERSION} (no ruby-build definition)")
+        return False
 
     print(f"Installing Ruby {RUBY_VERSION} (compiles from source, several "
           "minutes)...")
@@ -471,7 +536,7 @@ def install_ruby():
         print(f"  ERROR: rbenv install {RUBY_VERSION} failed. Usual causes: stale "
               f"ruby-build definitions or a missing compile header (see {LOG_PATH}).")
         FAILED_PACKAGES.append(f"ruby: {RUBY_VERSION} (rbenv install failed)")
-        return
+        return False
 
     run_command(f"{rbenv_bin} global {RUBY_VERSION}")
     run_command(f"{rbenv_bin} rehash")
@@ -480,10 +545,11 @@ def install_ruby():
                             shell=True, capture_output=True, text=True)
     if RUBY_VERSION in verify.stdout:
         print(f"Ruby {RUBY_VERSION} installed and active.")
-    else:
-        print(f"  WARNING: install ran but active ruby is: {verify.stdout.strip()} "
-              "(shims or PATH issue). Run: source ~/.bashrc")
-        FAILED_PACKAGES.append(f"ruby: {RUBY_VERSION} (verify failed)")
+        return True
+    print(f"  WARNING: install ran but active ruby is: {verify.stdout.strip()} "
+          "(shims or PATH issue). Run: source ~/.bashrc")
+    FAILED_PACKAGES.append(f"ruby: {RUBY_VERSION} (verify failed)")
+    return False
 
 
 def install_firefox_headless():
@@ -889,6 +955,9 @@ def install_base_dependencies():
         "nbtscan", "dsniff", "apache2", "secure-delete", "autoconf", "libpq-dev",
         "libmysqlclient-dev", "default-mysql-client", "libsvn-dev",
         "libsmbclient-dev", "libgcrypt20-dev",
+        # gssapi (pulled by ldeep) builds from source: krb5-config comes from
+        # libkrb5-dev, Python.h for the default pipx interpreter from python3-dev.
+        "libkrb5-dev", "python3-dev",
         "libbson-dev", "libmongoc-dev", "python3-pip", "netsniff-ng", "httptunnel",
         "ptunnel-ng", "udptunnel", "pipx", "python3-venv", "ruby-dev", "webhttrack",
         "minicom", "openjdk-21-jre", "gnome-tweaks", "recordmydesktop",
@@ -936,10 +1005,8 @@ def install_base_dependencies():
         # fatal on Python 3.10+ (TypeError: Missing required parameter 'digestmod') and breaks
         # EVERY NTLM LDAP bind done by a user-site tool here - certipy, knowsmore, kerberoast.
         # Pinning the floor forces a stale 2.6-era user-site ldap3 to be upgraded in place.
-        # The version specifier is deliberate: filter_uninstalled_pip() matches on package name
-        # only, so an unversioned "ldap3" would be skipped whenever ANY ldap3 is already present,
-        # leaving the broken one in place. Carrying ">=2.9.1" makes it miss the installed-name
-        # filter and re-run pip each pass, which upgrades rather than skips.
+        # filter_uninstalled_pip() honors the ">=" floor: an ldap3 below 2.9.1 counts as missing
+        # and is upgraded once; a satisfying copy is skipped like any other installed package.
         "ldap3>=2.9.1",
     ]
 
@@ -950,12 +1017,12 @@ def install_base_dependencies():
     else:
         print("All pip packages already installed, skipping.")
 
-    pipx_packages = ["urh", "scoutsuite", "checkov", "dnsrecon"]
-    for package in pipx_packages:
-        install_one("pipx", f"pipx install {package}", package)
+    pipx_install(["urh", "scoutsuite", "checkov", "dnsrecon"])
 
-    # --force claims impacket's ~/.local/bin scripts cleanly over stale copies
-    install_one("pipx", "pipx install --force impacket", "impacket")
+    # --force claims impacket's ~/.local/bin scripts cleanly over stale copies. Applied
+    # only when impacket is actually being installed; an existing pipx venv already owns
+    # those scripts and `pipx upgrade-all` on update keeps it current.
+    pipx_install(["impacket"], force=True)
 
     # certipy-ad in its OWN isolated pipx venv, NOT pip into shared user-site. Shared user-site
     # is exactly how certipy came to import a stale ldap3 2.6 (the broken NTLM digestmod above)
@@ -964,7 +1031,7 @@ def install_base_dependencies():
     # by whatever else lands in user-site. --force claims the certipy console script on PATH over
     # any prior pip-installed copy. The user-site ldap3>=2.9.1 pin above still covers the other
     # NTLM tools (knowsmore, kerberoast) that DO live in user-site.
-    install_one("pipx", "pipx install --force certipy-ad", "certipy-ad")
+    pipx_install(["certipy-ad"], force=True)
 
     # AD attack tooling that does NTLM LDAP binds (bloodyAD, coercer, lsassy, DonPAPI,
     # dploot) or ships its own CLI (bloodhound-python, ldeep, mitm6). Each lands in its
@@ -983,8 +1050,7 @@ def install_base_dependencies():
         "bloodhound", "ldeep", "mitm6", "bloodyAD",
         "coercer", "lsassy", "donpapi", "dploot",
     ]
-    for package in ad_pipx:
-        install_one("pipx", f"pipx install {package}", package)
+    pipx_install(ad_pipx)
 
     # install managed Go toolchain, then point the environment at /usr/local/go
     install_go()
@@ -1023,8 +1089,7 @@ def install_base_dependencies():
     # Install NetExec (skip if already present). NetExec requires Python >= 3.11,
     # which 22.04's system 3.10 does not meet - pin its venv to a modern interpreter
     # rather than the pipx default.
-    netexec_check = subprocess.run("pipx list", shell=True, capture_output=True, text=True)
-    if "netexec" in netexec_check.stdout.lower():
+    if "netexec" in pipx_installed():
         print("NetExec already installed, skipping.")
     else:
         print("Installing NetExec...")
@@ -1109,20 +1174,70 @@ def _toolkit_path_env():
         f"{os.environ.get('PATH', '')}"
     )
 
-def build_metasploit():
-    """Metasploit Framework (vendored bundle install to avoid system gem path / sudo)."""
-    msf_dir = "/vapt/exploits/metasploit-framework"
-    if os.path.exists(msf_dir):
-        print("Metasploit Framework already installed, skipping.")
+MSF_DIR = "/vapt/exploits/metasploit-framework"
+
+def _sync_metasploit_ruby():
+    """Bring the framework tree in line with RUBY_VERSION: make sure that Ruby is built
+    and active, write the pin into .ruby-version, and bundle the gems against it. Gems
+    are vendored per Ruby ABI (vendor/bundle/ruby/<abi>), so a Ruby bump always needs a
+    fresh bundle install; `bundle check` short-circuits when nothing moved. Shared by
+    the install and update passes."""
+    if not install_ruby():
+        print(f"  Skipping Metasploit bundle: Ruby {RUBY_VERSION} is not active.")
         return
-    print("Installing Metasploit Framework")
-    run_command(f"git clone https://github.com/rapid7/metasploit-framework.git {msf_dir}")
-    # Pin MSF to the rbenv Ruby this installer provides, not the upstream
-    # .ruby-version. This is a deliberate local edit to a tracked file, so a later
-    # git pull that touches .ruby-version aborts unless the puller carries it across.
-    run_command(f"echo '{RUBY_VERSION}' > {msf_dir}/.ruby-version")
-    run_command(f"cd {msf_dir} && bundle config set --local path vendor/bundle")
-    run_command(f"cd {msf_dir} && bundle install")
+
+    # The pin is a deliberate local edit to a tracked file. update_metasploit() discards
+    # it before pulling and this writes it back, so pulls never abort on it.
+    pin = f"{MSF_DIR}/.ruby-version"
+    current = ""
+    if os.path.exists(pin):
+        with open(pin) as f:
+            current = f.read().strip()
+    if current and _ver_tuple(current) > _ver_tuple(RUBY_VERSION):
+        print(f"  NOTE: upstream Metasploit now pins Ruby {current}, newer than the "
+              f"toolkit's {RUBY_VERSION}. If the bundle fails on a Ruby requirement, "
+              "bump RUBY_VERSION and re-run.")
+    if current != RUBY_VERSION:
+        with open(pin, "w") as f:
+            f.write(f"{RUBY_VERSION}\n")
+        print(f"  Pinned Metasploit to Ruby {RUBY_VERSION}.")
+
+    run_command(f"cd {MSF_DIR} && bundle config set --local path vendor/bundle")
+    if subprocess.run(f"cd {MSF_DIR} && bundle check", shell=True,
+                      capture_output=True).returncode == 0:
+        print("  Metasploit gems already satisfied.")
+        return
+    print(f"  Bundling Metasploit gems for Ruby {RUBY_VERSION} (several minutes)...")
+    install_one("bundle", f"cd {MSF_DIR} && bundle install", "metasploit-framework gems")
+
+def build_metasploit():
+    """Metasploit Framework (vendored bundle install to avoid system gem path / sudo).
+    An existing tree is re-synced rather than skipped, so re-running the install after a
+    RUBY_VERSION bump repairs the pin and the bundle instead of leaving them stale."""
+    if os.path.exists(MSF_DIR):
+        print("Metasploit Framework already installed, checking Ruby pin and bundle.")
+    else:
+        print("Installing Metasploit Framework")
+        if not run_command(f"git clone https://github.com/rapid7/metasploit-framework.git {MSF_DIR}"):
+            print(f"  WARNING: clone failed for {MSF_DIR} (see {LOG_PATH})")
+            FAILED_PACKAGES.append("git: metasploit-framework")
+            return
+    _sync_metasploit_ruby()
+
+def update_metasploit():
+    """Pull Metasploit, then re-pin and re-bundle. A plain `git pull` aborts as soon as
+    upstream touches .ruby-version, because the local pin is an uncommitted edit, and
+    even a clean pull that moves Gemfile.lock leaves msfconsole dying on missing gems
+    without a bundle install. Discard the pin, pull, then hand off to the shared sync."""
+    if not os.path.exists(MSF_DIR):
+        return
+    print("Updating Metasploit Framework")
+    run_command(f"cd {MSF_DIR} && git checkout -- .ruby-version")
+    if not run_command(f"cd {MSF_DIR} && git pull"):
+        print(f"  WARNING: Metasploit git pull failed (see {LOG_PATH}); "
+              "re-syncing the existing tree.")
+        FAILED_PACKAGES.append("git: metasploit-framework pull")
+    _sync_metasploit_ruby()
 
 def build_johntheripper():
     """JohnTheRipper (source build)."""
@@ -1212,6 +1327,8 @@ def tool_categories():
       label        - human name for menus and progress output
       clone_tools  - (repo_url, install_dir, setup_commands) for check_and_install()
       builders     - callables run on install for source-builds / release binaries
+      updaters     - optional; callables run on update only, for trees a plain git pull
+                     would break (Metasploit: local .ruby-version pin + re-bundle)
       update_paths - git-pull dirs on update (the clone_tools dirs that are plain pulls)
       go_tools     - (name, path, build_cmd) rebuilt on update only when the pull changed
       post         - callables run after this category's install/update (kismet upgrade,
@@ -1234,8 +1351,11 @@ def tool_categories():
                 ("https://github.com/MatheuZSecurity/D3m0n1z3dShell.git", "/vapt/exploits/D3m0n1z3dShell", ["chmod +x demonizedshell.sh"]),
             ],
             "builders": [build_metasploit],
+            # metasploit-framework is deliberately absent from update_paths: its pull has
+            # to step around the local .ruby-version pin and re-bundle afterward.
+            "updaters": [update_metasploit],
             "update_paths": [
-                "/vapt/exploits/social-engineer-toolkit", "/vapt/exploits/metasploit-framework",
+                "/vapt/exploits/social-engineer-toolkit",
                 "/vapt/exploits/ADFSpray", "/vapt/exploits/beef", "/vapt/exploits/DeathStar",
                 "/vapt/exploits/mimikatz", "/vapt/exploits/Responder-NG",
                 "/vapt/exploits/exploitdb", "/vapt/exploits/Covenant",
@@ -1601,6 +1721,9 @@ def update_toolsets():
                 continue
             if git_pull_changed(path):
                 run_command(f"cd {path} && {build}")
+        # Updaters: trees that need more than a plain pull (Metasploit re-pin + bundle).
+        for updater in spec.get("updaters", []):
+            updater()
         # post hooks (searchsploit-rc fix, kismet upgrade) run per-category on update too.
         for hook in spec["post"]:
             hook()
@@ -1617,6 +1740,7 @@ def update_toolsets():
     run_command("cd /vapt/misc/va-pt && git pull")
 
     print("Toolsets update complete.")
+    print_failure_summary()
 
 def choose_categories(action="install"):
     """Interactive toggle checklist. Returns the set of selected category slugs,
