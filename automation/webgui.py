@@ -424,12 +424,21 @@ class AppState:
                 except PreflightError as e:
                     self.engine_error = str(e)
                     return False, str(e)
+            # Bind address for msfrpcd's listener. WSL mirrored networking can't
+            # reach a 127.0.0.1-only bind, so default to 0.0.0.0 there (which also
+            # listens on loopback); the RPC client still connects to mcfg.host.
+            bind_host = a.msf_bind
+            if bind_host is None and _is_wsl():
+                bind_host = "0.0.0.0"
+                self.on_activity("phase", "WSL detected; binding msfrpcd to "
+                                 "0.0.0.0 so loopback is reachable (mirrored-mode "
+                                 "workaround)")
             self.msfd = MsfdManager(
                 host=self.mcfg.host, port=self.mcfg.port,
                 password=self.mcfg.password, ssl=self.mcfg.ssl,
                 username=self.mcfg.username, msfrpcd_path=msfrpcd_path,
                 autostart=not a.no_msf_autostart, run_as=run_as,
-                boot_timeout=120)
+                bind_host=bind_host, boot_timeout=120)
             try:
                 self.msfd.ensure()
             except PreflightError as e:
@@ -1427,6 +1436,17 @@ def r_autopwn_stop(req):
 # Small helpers used by the routes.
 # ===========================================================================
 
+def _is_wsl():
+    """True on WSL1/WSL2 (Microsoft kernel). Used to default msfrpcd's bind to
+    0.0.0.0, since WSL mirrored networking won't reach a 127.0.0.1-only bind."""
+    try:
+        with open("/proc/sys/kernel/osrelease") as f:
+            s = f.read().lower()
+        return "microsoft" in s or "wsl" in s
+    except OSError:
+        return False
+
+
 def _engine_ready():
     return APP is not None and APP.connected and APP.msf is not None
 
@@ -1601,6 +1621,11 @@ def _parse_args(argv):
     p.add_argument("--msf-user", default=None,
                    help="OS user to run an autostarted msfrpcd as "
                         "(default: the sudo-invoking user; not the RPC login name)")
+    p.add_argument("--msf-bind", default=None,
+                   help="address msfrpcd binds its listener to (-a). Default: "
+                        "--msf-host, or 0.0.0.0 when WSL is detected (WSL mirrored "
+                        "networking can't reach a 127.0.0.1-only bind). The RPC "
+                        "client still connects to --msf-host.")
     ssl = p.add_mutually_exclusive_group()
     ssl.add_argument("--msf-ssl", dest="msf_ssl", action="store_true", default=True)
     ssl.add_argument("--no-msf-ssl", dest="msf_ssl", action="store_false")
