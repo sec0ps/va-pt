@@ -1,134 +1,232 @@
-<!DOCTYPE html>
-<!--
-  Latchkey Engine - web console (Armitage-style front end)
-  Red Cell Security, LLC  -  MIT License
-  Served by webgui.py. Single-page app, vanilla JS, no build step.
--->
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>Latchkey Console</title>
-<link rel="stylesheet" href="/static/style.css">
-</head>
-<body>
+/* =============================================================================
+   Latchkey Engine web console - style.css
+   Red Cell Security, LLC - MIT License
+   Palette mirrors the rich TUI (crimson accent, amber secondary, dark ink).
+   ========================================================================== */
+:root{
+  --accent:#be1e2d; --amber:#d98a1e; --text:#ece9e8; --dim:#a5a1a0;
+  --faint:#6b6c6e; --ok:#3ecf8e; --info:#4aa8ff; --crit:#f0555f;
+  --high:#f2853a; --med:#e8c14a;
+  --bg:#0d0b0c; --bg2:#161314; --bg3:#1e1a1b; --line:#2b2627;
+  --mono:ui-monospace,"JetBrains Mono","SFMono-Regular",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{
+  background:var(--bg);color:var(--text);font-family:var(--sans);font-size:13px;
+  display:flex;flex-direction:column;height:100vh;overflow:hidden;
+  -webkit-text-size-adjust:100%;
+}
+h3{margin:0 0 4px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);font-weight:600}
+b{font-weight:600}
+.muted{color:var(--dim);font-weight:400}
+.pad{padding:10px}
+button,input,select{font-family:inherit}
 
-<header id="topbar">
-  <div class="brand">
-    <span class="logo">◆</span>
-    <span class="name">LATCHKEY</span>
-    <span class="ver" id="ver"></span>
-  </div>
-  <div class="topstat">
-    <span class="dot" id="engineDot"></span>
-    <button id="btnConnect" class="btn sm">Connect engine</button>
-    <span class="kv"><label>msfrpcd</label><b id="msfAddr">-</b></span>
-    <span class="kv"><label>firewall</label><b id="fwState">-</b>
-      <button id="btnFw" class="btn xs">toggle</button></span>
-    <span class="kv"><label>sessions</label><b id="sessCount">0</b></span>
-    <span class="kv"><label>phase</label><b id="phase">-</b></span>
-  </div>
-  <div class="counts" id="counts"></div>
-</header>
+/* ---- top bar ---- */
+#topbar{background:var(--bg2);border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:16px;padding:8px 12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:7px}
+.logo{color:var(--accent);font-size:16px}
+.name{font-weight:700;letter-spacing:.12em}
+.ver{color:var(--faint);font-size:11px}
+.topstat{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.kv{display:flex;align-items:center;gap:5px;font-size:12px}
+.kv label{color:var(--faint);text-transform:uppercase;font-size:10px;letter-spacing:.06em}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--faint);display:inline-block}
+.dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+.dot.err{background:var(--crit)}
+.counts{margin-left:auto;display:flex;gap:10px;flex-wrap:wrap;font-size:12px}
+.counts .seg b{color:var(--text)}
+.counts .seg label{color:var(--faint);margin-right:3px}
 
-<section id="controls">
-  <div class="ctl">
-    <h3>Scan</h3>
-    <div class="row">
-      <input id="scanScope" type="text" placeholder="10.0.0.0/24, host, a-b range">
-      <label class="chk"><input type="checkbox" id="scanFull"> all ports</label>
-      <button id="btnScan" class="btn">Scan</button>
-    </div>
-  </div>
-  <div class="ctl">
-    <h3>Autopwn</h3>
-    <div class="row">
-      <input id="apScope" type="text" placeholder="scope to auto-exploit">
-      <select id="apRank" title="minimum module rank">
-        <option value="great">great+</option>
-        <option value="good" selected>good+</option>
-        <option value="excellent">excellent</option>
-        <option value="normal">normal+</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="apStopFirst"> stop@1st</label>
-      <label class="chk"><input type="checkbox" id="apFull" checked> all ports</label>
-      <button id="btnAutopwn" class="btn accent">Launch</button>
-      <button id="btnAutopwnStop" class="btn danger" disabled>Stop</button>
-    </div>
-  </div>
-</section>
+/* ---- controls ---- */
+#controls{display:flex;gap:10px;padding:8px 12px;background:var(--bg2);
+  border-bottom:1px solid var(--line);flex-wrap:wrap}
+.ctl{flex:1;min-width:280px}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.chk{display:flex;align-items:center;gap:4px;color:var(--dim);font-size:12px;white-space:nowrap}
 
-<main id="grid">
-  <!-- HOSTS -->
-  <section id="hostsPane" class="pane">
-    <div class="pane-h">Hosts <span class="muted" id="hostCount"></span></div>
-    <div id="hostList" class="hostlist"></div>
-  </section>
+input[type=text],select{background:var(--bg);border:1px solid var(--line);color:var(--text);
+  padding:6px 8px;border-radius:5px;font-size:13px;min-width:0}
+.row input[type=text]{flex:1;min-width:120px}
+input:focus,select:focus{outline:none;border-color:var(--info)}
 
-  <!-- HOST DETAIL -->
-  <section id="detailPane" class="pane">
-    <div class="pane-h">Host <span class="muted" id="detailIp"></span>
-      <button id="btnFindAttacks" class="btn xs" disabled>find attacks</button>
-    </div>
-    <div id="detailBody" class="detail-body">
-      <p class="muted pad">Select a host, or run a scan.</p>
-    </div>
-  </section>
+.btn{background:var(--bg3);border:1px solid var(--line);color:var(--text);
+  padding:6px 12px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap}
+.btn:hover{border-color:var(--dim)}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.btn.sm{padding:5px 9px}
+.btn.xs{padding:3px 7px;font-size:11px;font-weight:500}
+.btn.accent{background:var(--accent);border-color:var(--accent)}
+.btn.accent:hover{filter:brightness(1.12)}
+.btn.danger{background:#3a1416;border-color:var(--crit);color:var(--crit)}
+.btn.danger:hover{background:var(--crit);color:#fff}
 
-  <!-- MODULE BROWSER -->
-  <section id="modPane" class="pane">
-    <div class="pane-h">Modules</div>
-    <div class="row pad">
-      <input id="modSearch" type="text" placeholder="search: vsftpd, ms17-010, CVE-2017-0144, tomcat...">
-      <button id="btnModSearch" class="btn sm">Search</button>
-    </div>
-    <div id="modResults" class="modresults"></div>
-    <div id="modDetail" class="moddetail"></div>
-  </section>
-</main>
+/* ---- main grid ---- */
+#grid{flex:1;display:grid;grid-template-columns:270px 1fr 340px;gap:1px;
+  background:var(--line);min-height:0;overflow:hidden}
+.pane{background:var(--bg);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.pane-h{padding:7px 10px;background:var(--bg2);border-bottom:1px solid var(--line);
+  font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);
+  display:flex;align-items:center;gap:8px;font-weight:600}
+.pane-h .btn{margin-left:auto}
 
-<section id="bottom">
-  <div class="tabs">
-    <button class="tab active" data-tab="feed">Activity</button>
-    <button class="tab" data-tab="sessions">Sessions <span id="sessTabN" class="badge">0</span></button>
-    <button class="tab" data-tab="jobs">Jobs</button>
-  </div>
-  <div id="tab-feed" class="tabpane active"><div id="feed" class="feed"></div></div>
-  <div id="tab-sessions" class="tabpane"><div id="sessionsBody"></div></div>
-  <div id="tab-jobs" class="tabpane"><div id="jobsBody"></div></div>
-</section>
+/* ---- host list ---- */
+.hostlist{overflow:auto;flex:1}
+.host{padding:8px 10px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;
+  gap:8px;align-items:center}
+.host:hover{background:var(--bg2)}
+.host.sel{background:var(--bg3);box-shadow:inset 3px 0 0 var(--accent)}
+.host .os{font-size:16px;width:20px;text-align:center}
+.host .hmain{flex:1;min-width:0}
+.host .hip{font-family:var(--mono);font-size:13px}
+.host .hname{font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.host .hbadges{display:flex;gap:4px;flex-wrap:wrap;margin-top:2px}
+.chip{font-size:10px;padding:1px 5px;border-radius:3px;background:var(--bg3);color:var(--dim);font-weight:600}
+.chip.state-compromised{background:#113524;color:var(--ok)}
+.chip.state-attacking{background:#3a2a10;color:var(--amber)}
+.chip.state-scanning,.chip.state-discovered,.chip.state-analyzed{background:#102030;color:var(--info)}
+.chip.state-clean{background:var(--bg3);color:var(--faint)}
+.chip.state-down,.chip.state-queued{background:var(--bg3);color:var(--faint)}
+.chip.state-unreachable{background:#3a2a10;color:var(--amber)}
+.chip.state-error{background:#3a1416;color:var(--crit)}
+.chip.sess{background:#113524;color:var(--ok)}
+.chip.cred{background:#3a2a10;color:var(--amber)}
+.chip.acc{background:#3a1416;color:var(--accent)}
+.chip.port{background:var(--bg3);color:var(--dim)}
 
-<!-- fire dialog -->
-<div id="fireModal" class="modal hidden">
-  <div class="modal-card">
-    <div class="modal-h"><span id="fireTitle">Fire module</span>
-      <button class="x" id="fireClose">×</button></div>
-    <div id="fireBody" class="modal-body"></div>
-    <div class="modal-f">
-      <button id="fireGo" class="btn accent">Fire</button>
-      <button id="fireCancel" class="btn">Cancel</button>
-    </div>
-  </div>
-</div>
+/* ---- detail ---- */
+.detail-body{overflow:auto;flex:1;padding:0}
+.detail-head{padding:10px;border-bottom:1px solid var(--line)}
+.detail-head .ip{font-family:var(--mono);font-size:16px}
+.detail-head .meta{color:var(--dim);font-size:12px;margin-top:3px}
+.sect{padding:8px 10px;border-bottom:1px solid var(--line)}
+.sect h4{margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim)}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{text-align:left;color:var(--faint);font-weight:600;font-size:10px;text-transform:uppercase;
+  padding:3px 6px;border-bottom:1px solid var(--line)}
+td{padding:4px 6px;border-bottom:1px solid var(--bg3);vertical-align:top}
+td.mono,.mono{font-family:var(--mono)}
+tr.svc:hover{background:var(--bg2)}
+.cvecount{color:var(--amber);font-weight:600}
+.cand{display:flex;align-items:center;gap:8px;padding:4px 6px;border-bottom:1px solid var(--bg3)}
+.cand .cmod{font-family:var(--mono);font-size:11px;flex:1;min-width:0;word-break:break-all}
+.cand .crank{font-size:10px;color:var(--faint);text-transform:uppercase}
+.fs{font-size:10px;padding:1px 5px;border-radius:3px;font-weight:600}
+.fs-session{background:#113524;color:var(--ok)}
+.fs-no_session{background:var(--bg3);color:var(--faint)}
+.fs-blocked,.fs-error{background:#3a1416;color:var(--crit)}
+.fs-deferred{background:#102030;color:var(--info)}
+.fs-rejected{background:var(--bg3);color:var(--faint)}
+.fs-access{background:#3a1416;color:var(--accent)}
+.fs-skipped{background:var(--bg3);color:var(--faint)}
+.finding{font-size:12px;padding:4px 6px;border-bottom:1px solid var(--bg3);font-family:var(--mono)}
+.finding .k{display:inline-block;width:70px;font-weight:600}
+.k-session{color:var(--ok)}.k-cred{color:var(--amber)}.k-access{color:var(--accent)}
+.src-unauth{color:var(--info)}
+.linklike{color:var(--info);cursor:pointer;text-decoration:underline dotted}
 
-<!-- session console -->
-<div id="consoleModal" class="modal hidden">
-  <div class="modal-card wide">
-    <div class="modal-h"><span id="consoleTitle">session</span>
-      <span class="grow"></span>
-      <button id="consoleStop" class="btn danger xs">kill session</button>
-      <button class="x" id="consoleClose">×</button></div>
-    <pre id="consoleOut" class="console-out"></pre>
-    <div class="console-in">
-      <span class="prompt">&gt;</span>
-      <input id="consoleCmd" type="text" autocomplete="off"
-             placeholder="command (shell / meterpreter) — Enter to send">
-    </div>
-  </div>
-</div>
+/* ---- modules ---- */
+.modresults{overflow:auto;max-height:40%;border-bottom:1px solid var(--line)}
+.modrow{padding:5px 8px;border-bottom:1px solid var(--bg3);cursor:pointer}
+.modrow:hover{background:var(--bg2)}
+.modrow.sel{background:var(--bg3)}
+.modrow .mt{font-size:9px;text-transform:uppercase;padding:0 4px;border-radius:3px;margin-right:5px;font-weight:700}
+.mt-exploit{background:#3a1416;color:var(--accent)}
+.mt-auxiliary{background:#3a2a10;color:var(--amber)}
+.mt-payload{background:#102030;color:var(--info)}
+.mt-post{background:var(--bg3);color:var(--dim)}
+.modrow .mf{font-family:var(--mono);font-size:11px;word-break:break-all}
+.modrow .mn{font-size:11px;color:var(--faint);display:block;margin-top:1px}
+.moddetail{overflow:auto;flex:1;padding:8px;font-size:12px}
+.moddetail .desc{color:var(--dim);margin:6px 0;white-space:pre-wrap;max-height:90px;overflow:auto}
+.opt{display:flex;gap:6px;align-items:center;margin:3px 0}
+.opt label{width:120px;font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis}
+.opt label.req{color:var(--amber)}
+.opt input,.opt select{flex:1;padding:3px 6px}
 
-<div id="toast" class="toast hidden"></div>
+/* ---- bottom tabs ---- */
+#bottom{height:200px;border-top:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column}
+.tabs{display:flex;background:var(--bg2);border-bottom:1px solid var(--line)}
+.tab{background:none;border:none;color:var(--dim);padding:7px 14px;cursor:pointer;font-size:12px;font-weight:600;
+  border-bottom:2px solid transparent}
+.tab.active{color:var(--text);border-bottom-color:var(--accent)}
+.badge{background:var(--bg3);border-radius:8px;padding:0 5px;font-size:10px;color:var(--ok)}
+.tabpane{display:none;flex:1;overflow:auto;min-height:0}
+.tabpane.active{display:block}
+.feed{font-family:var(--mono);font-size:11.5px;padding:6px 10px;line-height:1.55}
+.feed .t{color:var(--faint);margin-right:7px}
+.feed .nmap{color:var(--info)}.feed .msf{color:var(--amber)}
+.feed .fire{color:var(--accent);font-weight:600}.feed .phase{color:var(--text);font-weight:600}
+.feed .aux{color:var(--info)}.feed .brute{color:var(--amber)}
+.feed .scan,.feed .autopwn,.feed .analyze{color:var(--ok)}
 
-<script src="/static/app.js"></script>
-</body>
-</html>
+/* ---- sessions / jobs tables ---- */
+#sessionsBody,#jobsBody{padding:6px 10px}
+
+/* ---- modals ---- */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;
+  justify-content:center;z-index:50;padding:16px}
+.modal.hidden{display:none}
+.modal-card{background:var(--bg2);border:1px solid var(--line);border-radius:8px;width:480px;
+  max-width:100%;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+.modal-card.wide{width:760px}
+.modal-h{padding:10px 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;
+  font-weight:600}
+.modal-h .grow{flex:1}
+.x{background:none;border:none;color:var(--dim);font-size:20px;cursor:pointer;line-height:1}
+.modal-body{padding:12px;overflow:auto}
+.modal-f{padding:10px 12px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end}
+.modal-body .fld{margin-bottom:8px}
+.modal-body .fld>label{display:block;font-size:10px;text-transform:uppercase;color:var(--faint);margin-bottom:3px}
+.modal-body .fld input,.modal-body .fld select{width:100%}
+
+/* ---- console ---- */
+.console-out{flex:1;margin:0;padding:10px;overflow:auto;font-family:var(--mono);font-size:12px;
+  background:#070607;white-space:pre-wrap;word-break:break-word;min-height:260px;max-height:60vh;color:#d6f5e4}
+.console-in{display:flex;align-items:center;gap:6px;padding:8px;border-top:1px solid var(--line)}
+.console-in .prompt{color:var(--ok);font-family:var(--mono)}
+.console-in input{flex:1;font-family:var(--mono)}
+
+/* ---- toast ---- */
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--bg3);
+  border:1px solid var(--line);padding:9px 16px;border-radius:6px;z-index:60;font-size:12px;
+  box-shadow:0 6px 24px rgba(0,0,0,.5);max-width:90%}
+.toast.hidden{display:none}
+.toast.err{border-color:var(--crit);color:var(--crit)}
+.toast.ok{border-color:var(--ok);color:var(--ok)}
+
+/* ---- context menu (right-click / long-press) ---- */
+.ctxmenu{position:fixed;z-index:70;background:var(--bg2);border:1px solid var(--line);border-radius:6px;
+  box-shadow:0 8px 28px rgba(0,0,0,.6);min-width:190px;padding:4px}
+.ctxitem{padding:8px 12px;font-size:12px;cursor:pointer;border-radius:4px;white-space:nowrap}
+.ctxitem:hover{background:var(--bg3)}
+.ctxitem.danger{color:var(--crit)}
+.ctxsep{height:1px;background:var(--line);margin:4px 0}
+tr.svc{cursor:context-menu}
+
+/* ---- attack dialog (candidate list + auto-populated options) ---- */
+.atk-cands{max-height:40vh;overflow:auto;border-bottom:1px solid var(--line);margin-bottom:10px}
+.atk-cand{display:flex;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--bg3);cursor:pointer}
+.atk-cand:hover{background:var(--bg2)}
+.atk-cand.sel{background:var(--bg3);box-shadow:inset 3px 0 0 var(--accent)}
+.atk-cand .mf{flex:1;font-size:11px;word-break:break-all}
+.advopts{margin-top:8px;border:1px solid var(--line);border-radius:5px;padding:5px 9px}
+.advopts summary{cursor:pointer;color:var(--dim);font-size:11px;user-select:none}
+
+/* ---- responsive: tablet / narrow stacks the panes ---- */
+@media(max-width:1000px){
+  #grid{grid-template-columns:1fr;grid-template-rows:auto auto auto;overflow:auto}
+  .pane{max-height:60vh}
+  .hostlist{max-height:40vh}
+  body{overflow:auto;height:auto;min-height:100vh}
+  #bottom{height:auto;max-height:40vh}
+  .counts{margin-left:0;width:100%}
+}
+@media(max-width:620px){
+  .ctl{min-width:100%}
+  .topstat{gap:8px}
+  input[type=text]{font-size:16px} /* avoid iOS zoom-on-focus */
+}
