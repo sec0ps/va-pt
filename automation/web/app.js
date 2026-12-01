@@ -143,8 +143,11 @@ function renderHosts(hosts, stats) {
         <div class="hbadges">${badges.join("")}</div>
       </div></div>`;
   }).join("") || `<p class="muted pad">No hosts yet.</p>`;
-  list.querySelectorAll(".host").forEach(el =>
-    el.onclick = () => selectHost(el.dataset.ip));
+  list.querySelectorAll(".host").forEach(el => {
+    el.onclick = () => selectHost(el.dataset.ip);
+    el.oncontextmenu = (e) => { e.preventDefault(); hostMenu(el.dataset.ip, e.clientX, e.clientY); };
+    longPress(el, (x, y) => hostMenu(el.dataset.ip, x, y));
+  });
 }
 
 function selectHost(ip) {
@@ -173,11 +176,12 @@ function renderDetail(h) {
   html += `<div class="sect"><h4>Services (${h.services.length})</h4><table>
     <tr><th>port</th><th>svc</th><th>product / version</th><th>cve</th><th></th></tr>`;
   for (const s of h.services) {
-    html += `<tr class="svc"><td class="mono">${s.port}/${esc(s.protocol)}</td>
+    html += `<tr class="svc" data-port="${s.port}" data-name="${esc(s.name || "")}">
+      <td class="mono">${s.port}/${esc(s.protocol)}</td>
       <td>${esc(s.name || "-")}</td>
       <td>${esc((s.product || "") + " " + (s.version || "")).trim() || "-"}</td>
       <td>${s.cve_count ? `<span class="cvecount">${s.cve_count}${s.exploit_cves ? "/" + s.exploit_cves : ""}</span>` : "-"}</td>
-      <td><button class="btn xs" onclick="bruteSvc('${esc(h.ip)}',${s.port},'${esc(s.name)}')">brute</button></td>
+      <td><button class="btn xs" onclick="event.stopPropagation();serviceMenuAt(this,'${esc(h.ip)}',${s.port},'${esc(s.name || "")}')">actions ▾</button></td>
     </tr>`;
   }
   html += `</table></div>`;
@@ -210,6 +214,14 @@ function renderDetail(h) {
   if (findings.length) html += `<div class="sect"><h4>Findings</h4>${findings.join("")}</div>`;
 
   body.innerHTML = html;
+
+  // right-click / long-press a service row for its action menu
+  body.querySelectorAll("tr.svc").forEach(tr => {
+    const port = parseInt(tr.dataset.port, 10);
+    const name = tr.dataset.name || "";
+    tr.oncontextmenu = (e) => { e.preventDefault(); serviceMenu(h.ip, port, name, e.clientX, e.clientY); };
+    longPress(tr, (x, y) => serviceMenu(h.ip, port, name, x, y));
+  });
 }
 
 /* ====================================================================== */
@@ -291,25 +303,31 @@ async function quickFire(ip, module, port, rank) {
   } catch (e) { toast(e.message, "err"); }
 }
 
-function openFireDialog() {
-  if (!S.selectedModule) return;
-  if (!S.selectedIp) return toast("select a host first", "err");
-  const info = S.moduleInfo || {};
-  const host = S.hosts.find(h => h.ip === S.selectedIp);
-  const ports = host ? host.services.map(s => s.port) : [];
-  document.getElementById("fireTitle").textContent = "Fire " + S.selectedModule.fullname;
-  let html = `<div class="fld"><label>target host</label>
-    <input id="f_ip" type="text" value="${esc(S.selectedIp)}"></div>`;
-  html += `<div class="fld"><label>port (RPORT)</label>`;
-  if (ports.length) {
-    html += `<select id="f_port">${ports.map(p => `<option value="${p}">${p}</option>`).join("")}
-      <option value="0">(module default)</option></select>`;
-  } else {
-    html += `<input id="f_port" type="text" placeholder="port" value="0">`;
+/* Build the fire form (target, port, payload, TARGET, and ALL auto-populated
+   options) into `container` and record the module in S.fireCtx so submitFire
+   knows what to fire. Shared by the module browser and the per-port Attack
+   dialog. opts.fixedTarget omits the host/port fields (the Attack dialog pins
+   them via hidden inputs it owns). */
+function renderFireForm(container, modObj, info, ip, port, opts) {
+  opts = opts || {};
+  info = info || {};
+  S.fireCtx = { module: modObj.fullname, type: modObj.type };
+  let html = "";
+  if (!opts.fixedTarget) {
+    const host = S.hosts.find(h => h.ip === ip);
+    const ports = host ? host.services.map(s => s.port) : [];
+    html += `<div class="fld"><label>target host</label>
+      <input id="f_ip" type="text" value="${esc(ip || "")}"></div>`;
+    html += `<div class="fld"><label>port (RPORT)</label>`;
+    if (ports.length) {
+      html += `<select id="f_port">${ports.map(p => `<option value="${p}" ${p === port ? "selected" : ""}>${p}</option>`).join("")}
+        <option value="0">(module default)</option></select>`;
+    } else {
+      html += `<input id="f_port" type="text" value="${port || 0}">`;
+    }
+    html += `</div>`;
   }
-  html += `</div>`;
-
-  if (S.selectedModule.type === "exploit") {
+  if (modObj.type === "exploit") {
     const pls = info.payloads || [];
     html += `<div class="fld"><label>payload</label><select id="f_payload">
       <option value="">(auto — engine picks best reverse shell)</option>
@@ -321,22 +339,38 @@ function openFireDialog() {
         </select></div>`;
     }
   }
-  // required / notable options (skip the ones we set automatically)
+  // every option the module exposes, pre-filled with its default. RHOST/RPORT/
+  // LHOST/LPORT/SRVHOST are set automatically by the engine, so they're hidden.
   const auto = new Set(["RHOSTS", "RHOST", "RPORT", "LHOST", "LPORT", "SRVHOST"]);
-  const opts = (info.options || []).filter(o => !auto.has(o.name) && (o.required || o.name.match(/^(USERNAME|PASSWORD|TARGETURI|URI|PATH|USER_FILE|PASS_FILE)$/i)));
-  if (opts.length) {
-    html += `<div class="fld"><label>options</label></div>`;
-    for (const o of opts) {
-      const val = o.default == null ? "" : o.default;
-      html += `<div class="opt"><label class="${o.required ? "req" : ""}" title="${esc(o.desc)}">${esc(o.name)}</label>
-        <input data-opt="${esc(o.name)}" type="text" value="${esc(val)}" placeholder="${o.required ? "required" : esc(o.desc)}"></div>`;
-    }
-  }
-  document.getElementById("fireBody").innerHTML = html;
+  const all = (info.options || []).filter(o => !auto.has(o.name));
+  const main = all.filter(o => !o.advanced);
+  const adv = all.filter(o => o.advanced);
+  const row = o => {
+    const val = o.default == null ? "" : o.default;
+    return `<div class="opt"><label class="${o.required ? "req" : ""}" title="${esc(o.desc)}">${esc(o.name)}</label>
+      <input data-opt="${esc(o.name)}" type="text" value="${esc(val)}" placeholder="${o.required ? "required" : esc(o.desc)}"></div>`;
+  };
+  if (main.length) html += `<div class="fld"><label>options</label></div>` + main.map(row).join("");
+  if (adv.length) html += `<details class="advopts"><summary>advanced options (${adv.length})</summary>${adv.map(row).join("")}</details>`;
+  if (!all.length && modObj.type !== "exploit")
+    html += `<p class="muted">no settable options.</p>`;
+  container.innerHTML = html;
+}
+
+function openFireDialog() {
+  if (!S.selectedModule) return;
+  if (!S.selectedIp) return toast("select a host first", "err");
+  const host = S.hosts.find(h => h.ip === S.selectedIp);
+  const defPort = host && host.services[0] ? host.services[0].port : 0;
+  document.getElementById("fireTitle").textContent = "Fire " + S.selectedModule.fullname;
+  document.getElementById("fireBody").innerHTML = `<div id="fireForm"></div>`;
+  renderFireForm(document.getElementById("fireForm"), S.selectedModule,
+                 S.moduleInfo, S.selectedIp, defPort, {});
   showModal("fireModal");
 }
 
 async function submitFire() {
+  if (!S.fireCtx || !S.fireCtx.module) return toast("select a module first", "err");
   const ip = (document.getElementById("f_ip").value || "").trim();
   const port = parseInt(document.getElementById("f_port").value || "0", 10) || 0;
   const payloadEl = document.getElementById("f_payload");
@@ -348,10 +382,163 @@ async function submitFire() {
   const tEl = document.getElementById("f_target");
   if (tEl && tEl.value !== "") options.TARGET = tEl.value;
   try {
-    await post("/api/fire", { ip, module: S.selectedModule.fullname, port, payload, options });
+    await post("/api/fire", { ip, module: S.fireCtx.module, port, payload, options });
     hideModal("fireModal");
-    toast(`firing ${S.selectedModule.fullname.split("/").pop()} @ ${ip}:${port}…`, "ok");
+    toast(`firing ${S.fireCtx.module.split("/").pop()} @ ${ip}:${port}…`, "ok");
   } catch (e) { toast(e.message, "err"); }
+}
+
+/* ====================================================================== */
+/* context menus + per-host / per-port actions (Armitage-style)           */
+/* ====================================================================== */
+function hideCtx() { const e = document.getElementById("ctxmenu"); if (e) e.remove(); }
+function showCtx(x, y, items) {
+  hideCtx();
+  S.ctxAt = Date.now();
+  const m = document.createElement("div");
+  m.className = "ctxmenu"; m.id = "ctxmenu";
+  for (const it of items) {
+    if (it.sep) { const s = document.createElement("div"); s.className = "ctxsep"; m.appendChild(s); continue; }
+    const b = document.createElement("div");
+    b.className = "ctxitem" + (it.danger ? " danger" : "");
+    b.textContent = it.label;
+    b.onclick = (e) => { e.stopPropagation(); hideCtx(); it.onClick && it.onClick(); };
+    m.appendChild(b);
+  }
+  document.body.appendChild(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 8)) + "px";
+  m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 8)) + "px";
+}
+document.addEventListener("click", () => { if (Date.now() - (S.ctxAt || 0) > 250) hideCtx(); });
+document.addEventListener("scroll", hideCtx, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtx(); });
+
+/* long-press (touch) -> same menu as right-click, for tablet use */
+function longPress(el, fn) {
+  let t = null;
+  el.addEventListener("touchstart", (e) => {
+    const p = e.touches[0];
+    t = setTimeout(() => { t = null; fn(p.clientX, p.clientY); }, 500);
+  }, { passive: true });
+  ["touchend", "touchmove", "touchcancel"].forEach(ev =>
+    el.addEventListener(ev, () => { if (t) { clearTimeout(t); t = null; } }, { passive: true }));
+}
+
+function serviceMenuAt(btn, ip, port, name) {
+  const r = btn.getBoundingClientRect();
+  serviceMenu(ip, port, name, r.left, r.bottom);
+}
+function hostMenu(ip, x, y) {
+  selectHost(ip);
+  showCtx(x, y, [
+    { label: "Find attacks", onClick: () => findAttacks(ip) },
+    { label: "Autopwn this host", onClick: () => autopwnHost(ip) },
+    { label: "Re-scan (all ports)", onClick: () => rescanHost(ip) },
+    { sep: true },
+    { label: "Brute login services", onClick: () => bruteAll(ip) },
+  ]);
+}
+function serviceMenu(ip, port, name, x, y) {
+  selectHost(ip);
+  showCtx(x, y, [
+    { label: `Attack ${port}${name ? "/" + name : ""}…`, onClick: () => openAttackDialog(ip, port, name) },
+    { label: "Brute force", onClick: () => bruteSvc(ip, port, name) },
+    { label: "Run auxiliary…", onClick: () => openAuxDialog(ip, port, name, x, y) },
+    { sep: true },
+    { label: "Find attacks (host)", onClick: () => findAttacks(ip) },
+  ]);
+}
+
+async function findAttacks(ip) {
+  try { await post(`/api/host/${ip}/analyze`); toast(`finding attacks on ${ip}…`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
+}
+async function autopwnHost(ip) {
+  if (!confirm(`Autopwn ${ip}? Fires exploits automatically. Authorized targets only.`)) return;
+  try {
+    await post("/api/autopwn/start", {
+      scope: ip, min_rank: document.getElementById("apRank").value,
+      stop_at_first_session: document.getElementById("apStopFirst").checked, full_ports: true,
+    });
+    toast(`autopwn launched on ${ip}`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+async function rescanHost(ip) {
+  try { await post("/api/scan", { scope: ip, full_ports: true }); toast(`re-scanning ${ip}…`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
+}
+function bruteAll(ip) {
+  const host = S.hosts.find(h => h.ip === ip);
+  if (!host) return;
+  const loginable = /^(ssh|ftp|telnet|mysql|postgres|postgresql|ms-sql-s|mssql|microsoft-ds|netbios-ssn|smb|vnc|redis)$/i;
+  const svcs = host.services.filter(s => loginable.test(s.name || ""));
+  if (!svcs.length) return toast("no brute-forceable login services on this host", "err");
+  svcs.forEach(s => bruteSvc(ip, s.port, s.name));
+  toast(`brute ${svcs.length} service(s) on ${ip}…`, "ok");
+}
+
+/* Attack dialog: every candidate exploit for the port, each showing its
+   auto-populated options when selected. */
+async function openAttackDialog(ip, port, name) {
+  const host = S.hosts.find(h => h.ip === ip);
+  S.fireCtx = { module: null, type: null };
+  document.getElementById("fireTitle").textContent = `Attack ${port}${name ? "/" + name : ""} on ${ip}`;
+  const cands = (host ? host.candidates : [])
+    .filter(c => (c.port === port || c.port === 0) &&
+                 (c.module.startsWith("exploit/") || c.source === "msf"));
+  let html = `<div class="atk-cands">`;
+  if (!cands.length) {
+    html += `<p class="muted pad">No mapped exploit candidates for this port.
+      <button class="btn xs" onclick="findAttacks('${esc(ip)}')">find attacks</button>
+      or use the Module browser.</p>`;
+  } else {
+    html += cands.map(c => `<div class="atk-cand" data-mod="${esc(c.module)}">
+      <span class="mf mono">${esc(c.module)}</span>
+      <span class="crank">${esc(c.rank || c.source)}</span>
+      ${c.fire_status ? `<span class="fs fs-${c.fire_status}" title="${esc(c.fire_detail)}">${c.fire_status}</span>` : ""}
+    </div>`).join("");
+  }
+  html += `</div>
+    <input type="hidden" id="f_ip" value="${esc(ip)}">
+    <input type="hidden" id="f_port" value="${port}">
+    <div id="fireForm" class="muted pad">Select a module above to see and edit its options.</div>`;
+  document.getElementById("fireBody").innerHTML = html;
+  document.querySelectorAll(".atk-cand").forEach(el => el.onclick = async () => {
+    document.querySelectorAll(".atk-cand").forEach(x => x.classList.remove("sel"));
+    el.classList.add("sel");
+    await selectAttackModule(el.dataset.mod, ip, port);
+  });
+  if (cands.length === 1) {
+    document.querySelector(".atk-cand").classList.add("sel");
+    await selectAttackModule(cands[0].module, ip, port);
+  }
+  showModal("fireModal");
+}
+async function selectAttackModule(module, ip, port) {
+  const form = document.getElementById("fireForm");
+  form.className = ""; form.innerHTML = `<p class="muted">loading options…</p>`;
+  try {
+    const info = await get("/api/module/info?fullname=" + encodeURIComponent(module));
+    renderFireForm(form, { fullname: module, type: info.type || "exploit" }, info, ip, port, { fixedTarget: true });
+  } catch (e) { form.innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+}
+
+/* Auxiliary picker: list aux/unauth candidates for the port in a submenu. */
+function openAuxDialog(ip, port, name, x, y) {
+  const host = S.hosts.find(h => h.ip === ip);
+  const cands = (host ? host.candidates : [])
+    .filter(c => (c.port === port || c.port === 0) &&
+                 (c.module.startsWith("auxiliary/") || c.source === "unauth" || c.source === "auxiliary"));
+  if (!cands.length) return toast("no auxiliary candidates for this port — run find attacks", "err");
+  showCtx(x || 120, y || 120, cands.map(c => ({
+    label: c.module.replace(/^auxiliary\//, ""),
+    onClick: () => runAux(ip, c.module, port),
+  })));
+}
+async function runAux(ip, module, port) {
+  try { await post("/api/fire", { ip, module, port }); toast(`running ${module.split("/").pop()} @ ${ip}:${port}…`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
 }
 
 async function bruteSvc(ip, port, service) {
@@ -500,7 +687,8 @@ function wire() {
 }
 
 // expose inline-handler functions
-Object.assign(window, { quickFire, bruteSvc, openConsole, killSession, openFireDialog });
+Object.assign(window, { quickFire, bruteSvc, openConsole, killSession, openFireDialog,
+  serviceMenuAt, findAttacks, openAttackDialog });
 
 wire();
 loadFeed();
