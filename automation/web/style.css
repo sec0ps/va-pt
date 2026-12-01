@@ -215,6 +215,10 @@ tr.svc{cursor:context-menu}
 .atk-cand .mf{flex:1;font-size:11px;word-break:break-all}
 .advopts{margin-top:8px;border:1px solid var(--line);border-radius:5px;padding:5px 9px}
 .advopts summary{cursor:pointer;color:var(--dim);font-size:11px;user-select:none}
+.opthint{font-size:10.5px;color:var(--faint);margin:-1px 0 6px 126px;line-height:1.4}
+.opthint .otype{color:var(--info);font-family:var(--mono)}
+.opthint .oreq{color:var(--amber);font-weight:600}
+@media(max-width:620px){ .opthint{margin-left:0} }
 
 /* ---- responsive: tablet / narrow stacks the panes ---- */
 @media(max-width:1000px){
