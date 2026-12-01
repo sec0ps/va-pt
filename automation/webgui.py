@@ -1448,12 +1448,48 @@ def _is_wsl():
         return False
 
 
+def _iface_ipv4_cidrs():
+    """[(iface, 'A.B.C.D/len')] for each configured IPv4, from `ip -o -4 addr`."""
+    out = []
+    try:
+        r = subprocess.run(["ip", "-o", "-4", "addr", "show"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=5, text=True)
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) >= 4 and "inet" in p:
+                out.append((p[1], p[p.index("inet") + 1]))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
 def _lhost_for_target(target):
-    """LHOST to advertise for a reverse callback from `target`: the source IP of
-    the kernel route to it. Uses `ip route get`, which reads the routing table
-    (FIB) directly - reliable under WSL mirrored networking, where the engine's
-    UDP-connect source probe can return the wrong interface (e.g. the Tailscale
-    /32). Falls back to that probe if `ip` is unavailable or has no answer."""
+    """LHOST to advertise for a reverse callback from `target`.
+
+    1) Directly-connected subnet match: the local interface IP whose network
+       contains the target. This is ground truth for a reverse callback and is
+       immune to routing-table source quirks (WSL mirrored networking, or
+       Tailscale-installed routes, can otherwise report a /32 Tailscale address
+       as the preferred source for every destination).
+    2) else the kernel route source via `ip route get`.
+    3) else the engine's UDP-connect source probe.
+    A Tailscale /32 only matches its own exact host in step 1, so it is never
+    chosen for a LAN target - only when the route genuinely runs over it."""
+    try:
+        import ipaddress
+        tip = ipaddress.ip_address(target)
+        for _iface, cidr in _iface_ipv4_cidrs():
+            try:
+                iface = ipaddress.ip_interface(cidr)
+            except ValueError:
+                continue
+            if iface.network.is_loopback or iface.network.is_link_local:
+                continue
+            if tip.version == iface.ip.version and tip in iface.network:
+                return str(iface.ip)
+    except ValueError:
+        pass
     try:
         r = subprocess.run(["ip", "-o", "route", "get", target],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
