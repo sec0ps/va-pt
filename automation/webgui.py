@@ -428,12 +428,19 @@ class AppState:
                 host=self.mcfg.host, port=self.mcfg.port,
                 password=self.mcfg.password, ssl=self.mcfg.ssl,
                 username=self.mcfg.username, msfrpcd_path=msfrpcd_path,
-                autostart=not a.no_msf_autostart, run_as=run_as)
+                autostart=not a.no_msf_autostart, run_as=run_as,
+                boot_timeout=120)
             try:
                 self.msfd.ensure()
             except PreflightError as e:
-                self.engine_error = f"msfrpcd: {e}"
-                return False, self.engine_error
+                # ensure() only TCP-probes the port. msfrpcd can log "MSGRPC ready"
+                # and still not accept for a few more seconds on a cold boot, so a
+                # probe timeout is not proof it failed. Don't hard-fail here: the
+                # RPC connect below has its own retry loop and is the real
+                # validator. If the daemon truly never comes up, connect() reports
+                # it with a clearer (auth/SSL/unreachable) message.
+                logger.warning("msfrpcd not confirmed by port probe (%s); "
+                               "attempting the RPC connect anyway", e)
             self.msf = MsfClient(self.mcfg, on_activity=self.on_activity)
             try:
                 self.msf.connect()
