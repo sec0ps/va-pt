@@ -261,9 +261,6 @@ def pipx_install(packages, force=False):
     new venv claim console scripts over a stale pip-installed copy in ~/.local/bin."""
     have = pipx_installed()
     missing = [p for p in packages if _pep503(p) not in have]
-    present = [p for p in packages if p not in missing]
-    if present:
-        print(f"  pipx already has: {', '.join(present)} (skipping)")
     flag = " --force" if force else ""
     for pkg in missing:
         install_one("pipx", f"pipx install{flag} {pkg}", pkg)
@@ -397,7 +394,6 @@ def cleanup_old_directories():
 
 def check_and_install(repo_url, install_dir, setup_commands=None):
     if os.path.exists(install_dir):
-        print(f"{os.path.basename(install_dir)} already installed, skipping.")
         return
 
     print(f"Installing {os.path.basename(install_dir)}")
@@ -440,8 +436,6 @@ def fix_searchsploit_rc():
         with open(rc_path, "w") as f:
             f.writelines(corrected)
         print("Corrected searchsploit rc paths.")
-    else:
-        print("searchsploit rc already correct, skipping.")
 
 def install_go():
     go_bin = "/usr/local/go/bin/go"
@@ -452,7 +446,6 @@ def install_go():
                              capture_output=True, text=True).stdout
         m = re.search(r"go(\d+)\.(\d+)", out)
         if m and (int(m.group(1)), int(m.group(2))) >= (min_major, min_minor):
-            print(f"Go already installed: {out.strip()}")
             return
 
     # Ask go.dev for the current stable, fall back to a known-good pin
@@ -493,11 +486,8 @@ def install_wordlist_files():
         print("Weakpass dictionary already installed, skipping.")
 
 def install_ruby():
-    print("Checking Ruby version...")
-
     ruby_check = subprocess.run("ruby -v", shell=True, capture_output=True, text=True)
     if ruby_check.returncode == 0 and RUBY_VERSION in ruby_check.stdout:
-        print(f"Ruby {RUBY_VERSION} already installed and active, skipping.")
         return True
 
     rbenv_root = os.path.expanduser("~/.rbenv")
@@ -556,15 +546,16 @@ def install_firefox_headless():
     """Install a real .deb Firefox from Mozilla's APT repo (not the Ubuntu snap
     shim, which cannot be driven headless by ZAP's Selenium) plus a matching
     geckodriver on PATH. ZAP's AJAX spider needs both."""
-    print("Installing headless Firefox (.deb) and geckodriver")
-
     real = subprocess.run(
         "readlink -f \"$(command -v firefox)\" 2>/dev/null", shell=True,
         capture_output=True, text=True).stdout.strip()
     have_deb = bool(real) and "/snap" not in real and os.path.exists(
         "/etc/apt/sources.list.d/mozilla.list")
 
+    changed = False
     if not have_deb:
+        print("Installing headless Firefox (.deb from packages.mozilla.org)")
+        changed = True
         run_command("sudo snap remove firefox")          # no-op if not a snap
         run_command("sudo apt-get purge -y firefox")     # transitional package
         run_command("sudo install -d -m 0755 /etc/apt/keyrings")
@@ -581,12 +572,11 @@ def install_firefox_headless():
         run_command("sudo DEBIAN_FRONTEND=noninteractive apt-get update")
         run_command(
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y firefox")
-    else:
-        print("Real .deb Firefox already present, skipping repo setup.")
 
     if subprocess.run("command -v geckodriver", shell=True,
                       capture_output=True).returncode != 0:
         print("Installing geckodriver")
+        changed = True
         run_command(
             "cd /tmp && GV=$(curl -s "
             "https://api.github.com/repos/mozilla/geckodriver/releases/latest "
@@ -597,9 +587,9 @@ def install_firefox_headless():
             "tar -xzf geckodriver.tar.gz && "
             "sudo install -m 0755 geckodriver /usr/local/bin/geckodriver && "
             "rm -f geckodriver geckodriver.tar.gz")
-    else:
-        print("geckodriver already present, skipping.")
 
+    if not changed:
+        return
     ff = subprocess.run("firefox --version 2>/dev/null", shell=True,
                         capture_output=True, text=True).stdout.strip()
     gd = subprocess.run("geckodriver --version 2>/dev/null", shell=True,
@@ -618,8 +608,6 @@ def install_chrome_headless():
     Without this, katana falls back to a static parse. That is not a degraded crawl
     of a javascript application, it is the shell page and nothing else, so a scan
     looks like it completed while covering none of the app."""
-    print("Installing Chromium (katana headless crawl)")
-
     # command -v is POSIX and takes one name, so dash silently ignores the rest.
     # Loop instead, or an existing Chrome goes undetected and this reinstalls.
     probe = ('for b in chromium chromium-browser google-chrome '
@@ -627,8 +615,8 @@ def install_chrome_headless():
     have = subprocess.run(probe, shell=True, capture_output=True,
                           text=True).stdout.strip()
     if have:
-        print(f"  browser already present at {have}, skipping.")
         return
+    print("Installing Chromium (katana headless crawl)")
 
     # On 22.04+ the chromium and chromium-browser apt packages are snap shims, so
     # the snap is the real install either way. apt first for releases where it is
@@ -708,8 +696,6 @@ def ensure_modern_python():
 
     sys_ver = _py_version("python3")
     if sys_ver and sys_ver >= MIN_PIPX_PY:
-        print(f"System python3 is {sys_ver[0]}.{sys_ver[1]} (>= {MIN_PIPX_PY[0]}.{MIN_PIPX_PY[1]}); "
-              "no separate interpreter needed.")
         _ensure_dev("python3-dev")
         return "python3"
 
@@ -718,7 +704,6 @@ def ensure_modern_python():
     want = f"python{MIN_PIPX_PY[0]}.{MIN_PIPX_PY[1]}"
     if subprocess.run(f"command -v {want}", shell=True,
                       capture_output=True).returncode == 0:
-        print(f"{want} already present for pipx tools that need it.")
         _ensure_dev(f"{want}-dev")
         return want
 
@@ -754,7 +739,6 @@ def install_kismet():
     non-interactively; NOT started. Idempotent on the kismet binary."""
     if subprocess.run("command -v kismet", shell=True,
                       capture_output=True).returncode == 0:
-        print("Kismet already installed, skipping.")
         return
 
     # Resolve the running release locally and install the repo that matches this host
@@ -931,9 +915,10 @@ def finalize_pipx_path():
     run_command("pipx ensurepath")
     local_bin = os.path.expanduser("~/.local/bin")
     if os.path.isdir(local_bin) and local_bin not in os.environ.get("PATH", "").split(":"):
+        # Not inherited from the operator's shell, so that shell can't see pipx tools yet.
         os.environ["PATH"] = f"{local_bin}:{os.environ['PATH']}"
-    print(f"pipx tools are in {local_bin} (added to PATH for future shells).")
-    print("  -> For your CURRENT shell, run:  source ~/.bashrc   (or open a new terminal)")
+        print(f"pipx tools are in {local_bin} (added to PATH for future shells).")
+        print("  -> For your CURRENT shell, run:  source ~/.bashrc   (or open a new terminal)")
 
 
 def install_base_dependencies():
@@ -980,8 +965,6 @@ def install_base_dependencies():
     if missing_apt:
         print(f"Installing {len(missing_apt)} missing apt packages...")
         apt_install(missing_apt)
-    else:
-        print("All apt packages already installed, skipping.")
 
     # refresh PEP 668 flag detection now that pip may have just been installed/upgraded
     PIP = "pip3 install" + pip_flags()
@@ -1014,8 +997,6 @@ def install_base_dependencies():
     if missing_pip:
         print(f"Installing {len(missing_pip)} missing pip packages...")
         pip_install(missing_pip)
-    else:
-        print("All pip packages already installed, skipping.")
 
     pipx_install(["urh", "scoutsuite", "checkov", "dnsrecon"])
 
@@ -1073,9 +1054,7 @@ def install_base_dependencies():
 
     # Install Rust (skip if already present)
     cargo_bin = os.path.expanduser("~/.cargo/bin/rustc")
-    if os.path.exists(cargo_bin) or subprocess.run("command -v rustc", shell=True, capture_output=True, text=True).returncode == 0:
-        print("Rust already installed, skipping.")
-    else:
+    if not (os.path.exists(cargo_bin) or subprocess.run("command -v rustc", shell=True, capture_output=True, text=True).returncode == 0):
         print("Installing Rust...")
         if not run_command("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"):
             FAILED_PACKAGES.append("rust: toolchain")
@@ -1089,9 +1068,7 @@ def install_base_dependencies():
     # Install NetExec (skip if already present). NetExec requires Python >= 3.11,
     # which 22.04's system 3.10 does not meet - pin its venv to a modern interpreter
     # rather than the pipx default.
-    if "netexec" in pipx_installed():
-        print("NetExec already installed, skipping.")
-    else:
+    if "netexec" not in pipx_installed():
         print("Installing NetExec...")
         py = ensure_modern_python()
         if py:
@@ -1118,8 +1095,6 @@ def install_base_dependencies():
         run_command("cd /vapt/temp/cpanminus/App-cpanminus && sudo make install")
         run_command("rm -rf /vapt/temp/cpanminus")
         print("CPANminus installation complete.")
-    else:
-        print("CPANminus is already installed, skipping installation.")
 
     # Perl CPAN modules
     cpan_modules = [
@@ -1127,28 +1102,15 @@ def install_base_dependencies():
         "String::Random", "Net::IP", "Net::DNS"
     ]
     missing_cpan = filter_uninstalled_cpan(cpan_modules)
-    if missing_cpan:
-        for module in missing_cpan:
-            install_one("cpan", f"sudo cpanm {module}", module)
-    else:
-        print("All Perl modules already installed, skipping.")
+    for module in missing_cpan:
+        install_one("cpan", f"sudo cpanm {module}", module)
 
-    # bettercap precompiled release binary; runs as root, so placed in /usr/local/bin
-    if os.path.exists("/usr/local/bin/bettercap"):
-        print("bettercap already installed, skipping.")
-    else:
-        print("Installing bettercap")
-        run_command("cd /tmp && curl -sL -o bettercap.zip https://github.com/bettercap/bettercap/releases/latest/download/bettercap_linux_amd64.zip")
-        run_command("cd /tmp && 7z x bettercap.zip -y")
-        run_command("cd /tmp && sudo install -m 755 bettercap /usr/local/bin/bettercap")
-        run_command("cd /tmp && rm -f bettercap.zip bettercap bettercap_linux_amd64.sha256")
+    install_bettercap()
 
     # Set up firewall rules (idempotent; --force avoids the interactive y/n prompt)
-    print("Configuring firewall rules...")
     ufw_status = subprocess.run("sudo ufw status", shell=True, capture_output=True, text=True)
-    if "Status: active" in ufw_status.stdout and "22/tcp" in ufw_status.stdout:
-        print("Firewall already configured, skipping.")
-    else:
+    if not ("Status: active" in ufw_status.stdout and "22/tcp" in ufw_status.stdout):
+        print("Configuring firewall rules...")
         run_command("sudo ufw default deny incoming")
         run_command("sudo ufw default allow outgoing")
         run_command("sudo ufw allow 22/tcp")
@@ -1205,7 +1167,6 @@ def _sync_metasploit_ruby():
     run_command(f"cd {MSF_DIR} && bundle config set --local path vendor/bundle")
     if subprocess.run(f"cd {MSF_DIR} && bundle check", shell=True,
                       capture_output=True).returncode == 0:
-        print("  Metasploit gems already satisfied.")
         return
     print(f"  Bundling Metasploit gems for Ruby {RUBY_VERSION} (several minutes)...")
     install_one("bundle", f"cd {MSF_DIR} && bundle install", "metasploit-framework gems")
@@ -1214,9 +1175,7 @@ def build_metasploit():
     """Metasploit Framework (vendored bundle install to avoid system gem path / sudo).
     An existing tree is re-synced rather than skipped, so re-running the install after a
     RUBY_VERSION bump repairs the pin and the bundle instead of leaving them stale."""
-    if os.path.exists(MSF_DIR):
-        print("Metasploit Framework already installed, checking Ruby pin and bundle.")
-    else:
+    if not os.path.exists(MSF_DIR):
         print("Installing Metasploit Framework")
         if not run_command(f"git clone https://github.com/rapid7/metasploit-framework.git {MSF_DIR}"):
             print(f"  WARNING: clone failed for {MSF_DIR} (see {LOG_PATH})")
@@ -1243,7 +1202,6 @@ def build_johntheripper():
     """JohnTheRipper (source build)."""
     jtr_dir = "/vapt/passwords/JohnTheRipper"
     if os.path.exists(jtr_dir):
-        print("JohnTheRipper already installed, skipping.")
         return
     print("Installing JohnTheRipper")
     run_command("cd /vapt/passwords && git clone https://github.com/magnumripper/JohnTheRipper.git")
@@ -1270,7 +1228,6 @@ def install_wireless_apt():
     needs libnl-*-dev) and clones, so its deps are in place first."""
     missing = filter_uninstalled_apt(WIRELESS_APT)
     if not missing:
-        print("All wireless apt packages already installed, skipping.")
         return
     print(f"Installing {len(missing)} wireless apt packages...")
     apt_install(missing)
@@ -1279,7 +1236,6 @@ def build_aircrack():
     """Aircrack-ng (source build; tarball, not a git repo)."""
     aircrack_dir = "/vapt/wireless/aircrack-ng-1.7"
     if os.path.exists(aircrack_dir):
-        print("Aircrack-ng already installed, skipping.")
         return
     print("Installing Aircrack-ng")
     run_command("cd /vapt/wireless && wget https://download.aircrack-ng.org/aircrack-ng-1.7.tar.gz")
@@ -1295,7 +1251,6 @@ def build_zap():
     """OWASP ZAP (release tarball)."""
     zap_dir = "/vapt/web/zap"
     if os.path.exists(zap_dir):
-        print("OWASP ZAP already installed, skipping.")
         return
     print("Installing OWASP ZAP")
     run_command("cd /vapt/web && wget https://github.com/zaproxy/zaproxy/releases/download/v2.17.0/ZAP_2.17.0_Linux.tar.gz")
@@ -1309,7 +1264,6 @@ def install_bettercap():
     does not re-download it every time. Remove /usr/local/bin/bettercap to force a
     refresh to the latest release."""
     if os.path.exists("/usr/local/bin/bettercap"):
-        print("bettercap already installed, skipping.")
         return
     print("Installing bettercap")
     run_command("cd /tmp && curl -sL -o bettercap.zip https://github.com/bettercap/bettercap/releases/latest/download/bettercap_linux_amd64.zip")
