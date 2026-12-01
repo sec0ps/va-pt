@@ -198,6 +198,24 @@ tr.svc:hover{background:var(--bg2)}
 .toast.err{border-color:var(--crit);color:var(--crit)}
 .toast.ok{border-color:var(--ok);color:var(--ok)}
 
+/* ---- context menu (right-click / long-press) ---- */
+.ctxmenu{position:fixed;z-index:70;background:var(--bg2);border:1px solid var(--line);border-radius:6px;
+  box-shadow:0 8px 28px rgba(0,0,0,.6);min-width:190px;padding:4px}
+.ctxitem{padding:8px 12px;font-size:12px;cursor:pointer;border-radius:4px;white-space:nowrap}
+.ctxitem:hover{background:var(--bg3)}
+.ctxitem.danger{color:var(--crit)}
+.ctxsep{height:1px;background:var(--line);margin:4px 0}
+tr.svc{cursor:context-menu}
+
+/* ---- attack dialog (candidate list + auto-populated options) ---- */
+.atk-cands{max-height:40vh;overflow:auto;border-bottom:1px solid var(--line);margin-bottom:10px}
+.atk-cand{display:flex;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--bg3);cursor:pointer}
+.atk-cand:hover{background:var(--bg2)}
+.atk-cand.sel{background:var(--bg3);box-shadow:inset 3px 0 0 var(--accent)}
+.atk-cand .mf{flex:1;font-size:11px;word-break:break-all}
+.advopts{margin-top:8px;border:1px solid var(--line);border-radius:5px;padding:5px 9px}
+.advopts summary{cursor:pointer;color:var(--dim);font-size:11px;user-select:none}
+
 /* ---- responsive: tablet / narrow stacks the panes ---- */
 @media(max-width:1000px){
   #grid{grid-template-columns:1fr;grid-template-rows:auto auto auto;overflow:auto}
