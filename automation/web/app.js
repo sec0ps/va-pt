@@ -347,8 +347,20 @@ function renderFireForm(container, modObj, info, ip, port, opts) {
   const adv = all.filter(o => o.advanced);
   const row = o => {
     const val = o.default == null ? "" : o.default;
-    return `<div class="opt"><label class="${o.required ? "req" : ""}" title="${esc(o.desc)}">${esc(o.name)}</label>
-      <input data-opt="${esc(o.name)}" type="text" value="${esc(val)}" placeholder="${o.required ? "required" : esc(o.desc)}"></div>`;
+    let field;
+    if (o.enums && o.enums.length) {
+      field = `<select data-opt="${esc(o.name)}">${o.enums.map(e =>
+        `<option value="${esc(e)}" ${String(e) === String(val) ? "selected" : ""}>${esc(e)}</option>`).join("")}</select>`;
+    } else {
+      field = `<input data-opt="${esc(o.name)}" type="text" value="${esc(val)}"
+        placeholder="${o.required ? "required — no default" : esc(o.desc || "")}">`;
+    }
+    const bits = [];
+    if (o.desc) bits.push(esc(o.desc));
+    if (o.type) bits.push(`<span class="otype">${esc(o.type)}</span>`);
+    if (o.required) bits.push(`<span class="oreq">required</span>`);
+    const hint = bits.length ? `<div class="opthint">${bits.join(" · ")}</div>` : "";
+    return `<div class="opt"><label class="${o.required ? "req" : ""}">${esc(o.name)}${o.required ? " *" : ""}</label>${field}</div>${hint}`;
   };
   if (main.length) html += `<div class="fld"><label>options</label></div>` + main.map(row).join("");
   if (adv.length) html += `<details class="advopts"><summary>advanced options (${adv.length})</summary>${adv.map(row).join("")}</details>`;
