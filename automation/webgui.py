@@ -1447,6 +1447,27 @@ def _is_wsl():
         return False
 
 
+def _rpc_connect_host():
+    """Address the RPC client should connect to. 127.0.0.1 normally; under WSL
+    mirrored networking a loopback connect does not reach a locally-bound
+    listener, so return a real interface IP instead - preferring a private LAN
+    address (RFC1918) and skipping the Tailscale CGNAT /32, which won't hairpin.
+    msfrpcd is bound to 0.0.0.0 under WSL, so any of these addresses reaches it."""
+    if not _is_wsl():
+        return "127.0.0.1"
+    import ipaddress
+    pairs = [(i, a) for i, a in _iface_ipv4s() if not a.startswith("127.")]
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    for _, a in pairs:
+        try:
+            ip = ipaddress.ip_address(a)
+            if ip.is_private and ip not in cgnat:
+                return a
+        except ValueError:
+            continue
+    return pairs[0][1] if pairs else "127.0.0.1"
+
+
 def _engine_ready():
     return APP is not None and APP.connected and APP.msf is not None
 
@@ -1615,7 +1636,10 @@ def _parse_args(argv):
                         "when omitted (required unless --no-token)")
     p.add_argument("--no-token", action="store_true",
                    help="disable the token gate (only safe on a loopback bind)")
-    p.add_argument("--msf-host", default="127.0.0.1")
+    p.add_argument("--msf-host", default=None,
+                   help="address the RPC client connects to (default 127.0.0.1; "
+                        "under WSL, a local LAN IP, since mirrored networking can't "
+                        "reach 127.0.0.1)")
     p.add_argument("--msf-port", type=int, default=55553)
     p.add_argument("--msf-pass", default=None, help="else MSF_RPC_PASS / config")
     p.add_argument("--msf-user", default=None,
@@ -1657,7 +1681,14 @@ def main(argv=None):
 
     # RPC login username stays the engine default ("msf" / MSF_RPC_USER); it is
     # NOT the OS drop-user (args.msf_user), which goes only to resolve_run_as.
-    mcfg = MsfConfig.from_env(host=args.msf_host, port=args.msf_port,
+    # Connect host: explicit --msf-host wins; otherwise 127.0.0.1, or a LAN IP
+    # under WSL where loopback can't reach the listener.
+    msf_host = args.msf_host or _rpc_connect_host()
+    if args.msf_host is None and msf_host != "127.0.0.1":
+        logger.info("WSL detected; RPC client will connect to %s:%d "
+                    "(127.0.0.1 is unreachable under mirrored networking)",
+                    msf_host, args.msf_port)
+    mcfg = MsfConfig.from_env(host=msf_host, port=args.msf_port,
                               password=args.msf_pass, ssl=args.msf_ssl)
     scfg = ScanConfig(nmap_path=args.nmap_path)
     APP = AppState(mcfg, scfg, args)
