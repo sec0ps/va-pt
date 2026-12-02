@@ -466,6 +466,21 @@ class Scanner:
                         service.port, len(creds))
         return creds
 
+    def nse_covers(self, service, catalog):
+        """True when nse_brute would actually run a brute script against this
+        service, applying the same gate nse_brute does: a catalog with a matching
+        brute script, the service probed (or carrying a product), and not a web
+        service left to the web scanner. The orchestrator reads this to decide
+        credential ownership. A service NSE covers is NSE's to discover; one it
+        does not cover is where the msf discovery brute still earns its place."""
+        if catalog is None:
+            return False
+        if self.cfg.skip_web_nse and _is_web_service(service):
+            return False
+        if (service.method or "").lower() != "probed" and not service.product:
+            return False
+        return bool(_match_catalog_scripts(service, catalog, key="brute_scripts"))
+
     # -- nmap exec --
 
     def _run_nmap(self, args, timeout, save_to=None, progress=None):
