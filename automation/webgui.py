@@ -1012,18 +1012,42 @@ def _populate_candidates(ip):
         APP.run.set_candidates(ip, cands)
 
 
+def _populate_candidates_port(ip, port):
+    """Rebuild candidates for a single service only, leaving other ports'
+    candidates in place. Returns the count found for that port."""
+    host = APP.run.host_copy(ip)
+    if host is None:
+        return 0
+    svc = next((s for s in host.services if s.port == port), None)
+    if svc is None:
+        return 0
+    newc = []
+    try:
+        newc.extend(APP.msf.candidates_for_service(svc, host.os_match))
+        newc.extend(APP.msf.unauth_candidates_for_service(svc))
+    except Exception as e:
+        logger.debug("candidate build failed %s:%s: %s", ip, port, e)
+    kept = [c for c in host.candidates if c.port != port]
+    APP.run.set_candidates(ip, kept + newc)
+    return sum(1 for c in newc)
+
+
 @route("POST", r"/api/host/(?P<ip>[^/]+)/analyze")
 def r_host_analyze(req, ip):
     if not _engine_ready():
         return JSON({"error": "engine not connected"}, 409)
     if not APP.run.has_host(ip):
         return JSON({"error": "unknown host"}, 404)
-    job = APP.new_job("analyze", f"find attacks {ip}")
+    port = int((req.json() or {}).get("port") or req.arg("port") or 0)
+    job = APP.new_job("analyze", f"find attacks {ip}" + (f":{port}" if port else ""))
 
     def work():
         try:
-            _populate_candidates(ip)
-            n = len(APP.run.host_copy(ip).candidates)
+            if port:
+                n = _populate_candidates_port(ip, port)
+            else:
+                _populate_candidates(ip)
+                n = len(APP.run.host_copy(ip).candidates)
             APP.finish_job(job, "done", f"{n} candidate(s)")
         except Exception as e:
             APP.finish_job(job, "error", str(e))
@@ -1144,8 +1168,15 @@ def _manual_fire(host, ip, module, port, payload_name, options):
         if bad:
             logger.info("manual fire %s: ignored options not on module: %s",
                         module, ", ".join(bad))
+        # Advanced options are filled from the module's own default by MSF at
+        # execute time (msfrpc reports them missing with no readable default), so
+        # they must not block here — execute is the real gate. Mirrors the engine's
+        # _fire_once, so a manual fire behaves like autopwn (e.g. CheckModule on
+        # java_rmi_server is advanced and must not block the fire).
         supplied = set(payload.runoptions)
-        outstanding = [o for o in exploit.missing_required if o not in supplied]
+        advanced = msf._advanced_options(exploit)
+        outstanding = [o for o in exploit.missing_required
+                       if o not in supplied and o not in advanced]
         if outstanding:
             return None, "blocked", "unset required: " + ", ".join(sorted(outstanding))
         APP.on_activity("fire", f"execute {module} payload={payloads[0]} "
