@@ -458,12 +458,17 @@ function serviceMenu(ip, port, name, x, y) {
     { label: "Brute force", onClick: () => bruteSvc(ip, port, name) },
     { label: "Run auxiliary…", onClick: () => openAuxDialog(ip, port, name, x, y) },
     { sep: true },
-    { label: "Find attacks (host)", onClick: () => findAttacks(ip) },
+    { label: `Re-check attacks for :${port}`, onClick: () => findAttacksPort(ip, port) },
+    { label: "Find attacks (whole host)", onClick: () => findAttacks(ip) },
   ]);
 }
 
 async function findAttacks(ip) {
   try { await post(`/api/host/${ip}/analyze`); toast(`finding attacks on ${ip}…`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
+}
+async function findAttacksPort(ip, port) {
+  try { await post(`/api/host/${ip}/analyze`, { port }); toast(`re-checking attacks on ${ip}:${port}…`, "ok"); }
   catch (e) { toast(e.message, "err"); }
 }
 async function autopwnHost(ip) {
@@ -502,7 +507,7 @@ async function openAttackDialog(ip, port, name) {
   let html = `<div class="atk-cands">`;
   if (!cands.length) {
     html += `<p class="muted pad">No mapped exploit candidates for this port.
-      <button class="btn xs" onclick="findAttacks('${esc(ip)}')">find attacks</button>
+      <button class="btn xs" onclick="findAttacksPort('${esc(ip)}',${port})">find attacks for :${port}</button>
       or use the Module browser.</p>`;
   } else {
     html += cands.map(c => `<div class="atk-cand" data-mod="${esc(c.module)}">
@@ -700,7 +705,7 @@ function wire() {
 
 // expose inline-handler functions
 Object.assign(window, { quickFire, bruteSvc, openConsole, killSession, openFireDialog,
-  serviceMenuAt, findAttacks, openAttackDialog });
+  serviceMenuAt, findAttacks, findAttacksPort, openAttackDialog });
 
 wire();
 loadFeed();
