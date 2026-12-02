@@ -2034,6 +2034,9 @@ _LOGIN_MODULES = {
     "smb": "auxiliary/scanner/smb/smb_login",
     "vnc": "auxiliary/scanner/vnc/vnc_login",
     "redis": "auxiliary/scanner/redis/redis_login",
+    "exec": "auxiliary/scanner/rservices/rexec_login",
+    "login": "auxiliary/scanner/rservices/rlogin_login",
+    "shell": "auxiliary/scanner/rservices/rsh_login",
 }
 # Port fallback when the nmap service name is unrecognized.
 _LOGIN_PORTS = {
@@ -2047,6 +2050,9 @@ _LOGIN_PORTS = {
     139: "auxiliary/scanner/smb/smb_login",
     5900: "auxiliary/scanner/vnc/vnc_login",
     6379: "auxiliary/scanner/redis/redis_login",
+    512: "auxiliary/scanner/rservices/rexec_login",
+    513: "auxiliary/scanner/rservices/rlogin_login",
+    514: "auxiliary/scanner/rservices/rsh_login",
 }
 
 _BRUTE_SUCCESS_RE = re.compile(r"Success:\s*'([^']*)'")
@@ -2072,6 +2078,9 @@ _SESSION_CAPABLE_LOGINS = frozenset({
     "auxiliary/scanner/ssh/ssh_login",
     "auxiliary/scanner/ftp/ftp_login",
     "auxiliary/scanner/telnet/telnet_login",
+    "auxiliary/scanner/rservices/rexec_login",
+    "auxiliary/scanner/rservices/rlogin_login",
+    "auxiliary/scanner/rservices/rsh_login",
 })
 
 
