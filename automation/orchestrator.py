@@ -197,7 +197,8 @@ from scanner import Scanner, ScanConfig, NmapError
 from msf import (MsfClient, MsfConfig, RANK_VALUES, BRUTE_USER_SEED,
                  BRUTE_PASS_SEED, DEFERRED_BRUTE_PORTS, BRUTE_PORT_PEERS,
                  FIRE_DEFERRED, FIRE_REJECTED, login_module_for, locate_wordlist,
-                 write_builtin_wordlists, is_session_capable_login)
+                 write_builtin_wordlists, is_session_capable_login,
+                 MYSQL_LOGIN_MODULE, mysql_handshake_safe)
 from system import (preflight, PreflightError, FirewallManager, MsfdManager,
                     find_msfrpcd, resolve_run_as, resolve_iface_ip)
 
@@ -1298,6 +1299,15 @@ class Orchestrator:
                     continue  # already cracked, a non-opening login adds nothing
                 if self.scanner.nse_covers(svc, self._verify_catalog):
                     continue  # NSE owns discovery for this service
+                if (module == MYSQL_LOGIN_MODULE
+                        and not mysql_handshake_safe(svc.version)):
+                    # Rex::Proto::MySQL aborts on the pre-4.1 handshake before
+                    # testing a credential, so mysql_login is useless against a
+                    # pre-5.5 (or unidentified) banner; NSE owns mysql recovery.
+                    logger.info("brute: skipping mysql_login on %s:%s (banner "
+                                "'%s' not >=5.5)", host.ip, svc.port,
+                                svc.version or "unknown")
+                    continue
                 targets.append(("discover", host.ip, name, module,
                                 svc.port, None))
         return targets
