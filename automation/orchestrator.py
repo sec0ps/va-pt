@@ -1252,18 +1252,19 @@ class Orchestrator:
                     pass
 
     def _brute_targets(self):
-        """Classify each distinct login scanner on each live host into one of:
-        a seed target ("seed", ip, service, module, port, cred) whenever a
-        credential has been recovered on that port and no session holds it yet, so
-        the login is fired once to prove access (a session where the service opens
-        one, a verified-login proof where it does not, e.g. ftp); a discovery target
-        ("discover", ip, service, module, port, None) for a service with no
-        recovered credential that NSE does not cover; or nothing. SMB on 139/445 is
-        still claimed once, 139 only when it is the sole SMB port. A port already
-        holding a session is never a target. With no credential, a session-capable
-        service is NSE's miss to own rather than a guess, and an NSE-covered service
-        is left to NSE. mysql_login is never fired against a pre-5.5 banner (the
-        Rex::Proto::MySQL abort), proof or discovery, so NSE and the UDF own mysql."""
+        """Brute targets for a host in two passes. Pass one is credential-driven: a
+        seed target ("seed", ip, service, module, port, cred) for every recovered
+        credential whose service has a login scanner and whose port holds no session
+        yet, fired once to prove access (a session where the service opens one, a
+        verified-login proof where it does not, e.g. ftp). Pass two is service-driven
+        discovery ("discover", ip, service, module, port, None), one per scanner,
+        only where no credential is in hand and NSE does not cover the service; SMB
+        on 139/445 is claimed once, 139 only when it is the sole SMB port, and a
+        scanner already seeded in pass one is not discovered again. A port holding a
+        session is never a target; with no credential a session-capable service is
+        NSE's miss to own rather than a guess. mysql_login is never fired against a
+        pre-5.5 banner (the Rex::Proto::MySQL abort), proof or discovery, so NSE and
+        the UDF own mysql."""
         skip = (HostState.DOWN, HostState.QUEUED)
         targets = []
         for host in self.run.snapshot_hosts():
@@ -1272,47 +1273,62 @@ class Orchestrator:
             if host.state == HostState.UNREACHABLE:
                 continue
             sessioned = {s.port for s in host.sessions if s.port}
-            creds_by_port = {}
+            version_by_port = {}
+            name_by_port = {}
+            for svc in host.services:
+                version_by_port.setdefault(svc.port, svc.version)
+                name_by_port.setdefault(svc.port, svc.name or "")
+
+            # 1) Prove every recovered credential by logging in with it. Driven by
+            # the credentials, not the services, so a second port running the same
+            # service is proven too (ftp on 21 and 2121) and every cred on a port is
+            # tested, which also filters NSE's username==password guesses. mysql is
+            # the exception: the login aborts on the pre-4.1 handshake, so NSE and
+            # the UDF own the proof there.
+            seeded_modules = set()
+            seen_cred = set()
             for c in host.credentials:
-                if c.port:
-                    creds_by_port.setdefault(c.port, c)
+                if not c.port or c.port in sessioned:
+                    continue
+                module = login_module_for(c.service, c.port)
+                if not module:
+                    continue
+                if (module == MYSQL_LOGIN_MODULE
+                        and not mysql_handshake_safe(version_by_port.get(c.port, ""))):
+                    continue
+                key = (c.port, c.username, c.password)
+                if key in seen_cred:
+                    continue
+                seen_cred.add(key)
+                seeded_modules.add(module)
+                targets.append(("seed", host.ip,
+                                c.service or name_by_port.get(c.port, ""),
+                                module, c.port, c))
+
+            # 2) Discovery brute, one per login scanner, only where no credential is
+            # already in hand and NSE does not cover the service. SMB on 139/445 is
+            # claimed once (445 preferred), 139 only when it is the sole SMB port.
             seen = set()
             for svc in sorted(host.services,
                               key=lambda s: (s.port in DEFERRED_BRUTE_PORTS,
                                              s.port)):
                 module = login_module_for(svc.name, svc.port)
-                if not module or module in seen:
+                if not module or module in seen or module in seeded_modules:
                     continue
-                # Claim the scanner on its preferred port whether or not that port
-                # is used, so a port we already own cannot push selection onto a
-                # deferred fallback port (owning SMB on 445 must not send it to 139).
                 seen.add(module)
                 if svc.port in sessioned:
-                    continue  # already own a session here
-                name = svc.name or ""
-                mysql_blocked = (module == MYSQL_LOGIN_MODULE
-                                 and not mysql_handshake_safe(svc.version))
-                cred = creds_by_port.get(svc.port)
-                if cred is not None:
-                    # We have a credential; prove it by logging in. mysql is the
-                    # exception: the login aborts on the pre-4.1 handshake, so NSE
-                    # and the UDF own the proof there.
-                    if mysql_blocked:
-                        continue
-                    targets.append(("seed", host.ip, name, module,
-                                    svc.port, cred))
                     continue
-                # No credential on this port.
                 if is_session_capable_login(module):
                     continue  # NSE owns discovery and missed; do not guess.
                 if self.scanner.nse_covers(svc, self._verify_catalog):
                     continue  # NSE owns discovery for this service
-                if mysql_blocked:
+                if (module == MYSQL_LOGIN_MODULE
+                        and not mysql_handshake_safe(svc.version)):
                     logger.info("brute: skipping mysql_login on %s:%s (banner "
                                 "'%s' not >=5.5)", host.ip, svc.port,
                                 svc.version or "unknown")
                     continue
-                targets.append(("discover", host.ip, name, module,
+                targets.append(("discover", host.ip, svc.name or "", module,
                                 svc.port, None))
         return targets
 
