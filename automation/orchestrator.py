@@ -192,7 +192,7 @@ def _bootstrap_runtime():
 # Gate the runtime before any project module or third-party package is imported.
 _bootstrap_runtime()
 
-from state import RunState, HostState, TERMINAL_STATES
+from state import RunState, HostState, TERMINAL_STATES, Access
 from scanner import Scanner, ScanConfig, NmapError
 from msf import (MsfClient, MsfConfig, RANK_VALUES, BRUTE_USER_SEED,
                  BRUTE_PASS_SEED, DEFERRED_BRUTE_PORTS, BRUTE_PORT_PEERS,
@@ -1253,15 +1253,17 @@ class Orchestrator:
 
     def _brute_targets(self):
         """Classify each distinct login scanner on each live host into one of:
-        a seed target ("seed", ip, service, module, port, cred) for a
-        session-capable service NSE already cracked and no session holds, carrying
-        the recovered Credential; a discovery target ("discover", ip, service,
-        module, port, None) for a service NSE does not cover; or nothing. SMB on
-        139/445 is still claimed once, 139 only when it is the sole SMB port. A
-        port already holding a session is never a target. NSE has run by now, so a
-        session-capable service with no recovered credential is NSE's miss to own,
-        not an invitation to guess; and a service NSE covers but cannot open a
-        session for is left to NSE rather than re-bruted here."""
+        a seed target ("seed", ip, service, module, port, cred) whenever a
+        credential has been recovered on that port and no session holds it yet, so
+        the login is fired once to prove access (a session where the service opens
+        one, a verified-login proof where it does not, e.g. ftp); a discovery target
+        ("discover", ip, service, module, port, None) for a service with no
+        recovered credential that NSE does not cover; or nothing. SMB on 139/445 is
+        still claimed once, 139 only when it is the sole SMB port. A port already
+        holding a session is never a target. With no credential, a session-capable
+        service is NSE's miss to own rather than a guess, and an NSE-covered service
+        is left to NSE. mysql_login is never fired against a pre-5.5 banner (the
+        Rex::Proto::MySQL abort), proof or discovery, so NSE and the UDF own mysql."""
         skip = (HostState.DOWN, HostState.QUEUED)
         targets = []
         for host in self.run.snapshot_hosts():
@@ -1288,22 +1290,24 @@ class Orchestrator:
                 if svc.port in sessioned:
                     continue  # already own a session here
                 name = svc.name or ""
-                if is_session_capable_login(module):
-                    cred = creds_by_port.get(svc.port)
-                    if cred is not None:
-                        targets.append(("seed", host.ip, name, module,
-                                        svc.port, cred))
-                    # no cred: NSE owns discovery and missed; do not guess.
+                mysql_blocked = (module == MYSQL_LOGIN_MODULE
+                                 and not mysql_handshake_safe(svc.version))
+                cred = creds_by_port.get(svc.port)
+                if cred is not None:
+                    # We have a credential; prove it by logging in. mysql is the
+                    # exception: the login aborts on the pre-4.1 handshake, so NSE
+                    # and the UDF own the proof there.
+                    if mysql_blocked:
+                        continue
+                    targets.append(("seed", host.ip, name, module,
+                                    svc.port, cred))
                     continue
-                if svc.port in creds_by_port:
-                    continue  # already cracked, a non-opening login adds nothing
+                # No credential on this port.
+                if is_session_capable_login(module):
+                    continue  # NSE owns discovery and missed; do not guess.
                 if self.scanner.nse_covers(svc, self._verify_catalog):
                     continue  # NSE owns discovery for this service
-                if (module == MYSQL_LOGIN_MODULE
-                        and not mysql_handshake_safe(svc.version)):
-                    # Rex::Proto::MySQL aborts on the pre-4.1 handshake before
-                    # testing a credential, so mysql_login is useless against a
-                    # pre-5.5 (or unidentified) banner; NSE owns mysql recovery.
+                if mysql_blocked:
                     logger.info("brute: skipping mysql_login on %s:%s (banner "
                                 "'%s' not >=5.5)", host.ip, svc.port,
                                 svc.version or "unknown")
@@ -1328,17 +1332,26 @@ class Orchestrator:
         with self.run.worker_slot():
             try:
                 if mode == "seed":
-                    # Credential is already recorded by the NSE phase; the opener
-                    # only lands the session, so add sessions and leave the cred.
-                    _, sessions = self.msf.brute_service_seeded(
+                    # Credential is already recorded by the NSE phase; prove access
+                    # with it. A session where the service opens one, otherwise the
+                    # verified-login proof as an access finding (e.g. ftp).
+                    sessions, proof = self.msf.brute_service_seeded(
                         service, module, ip, port, cred.username, cred.password)
+                    pair = f"{cred.username}:{cred.password or '(blank)'}"
                     for s in sessions:
                         self.run.add_session(ip, s)
                     if sessions:
                         self.run.record_activity(
                             "brute", f"{ip}:{port} {service} session opened from "
-                                     f"recovered cred {cred.username}:"
-                                     f"{cred.password or '(blank)'}")
+                                     f"recovered cred {pair}")
+                    elif proof:
+                        self.run.add_access(ip, Access(
+                            service=service or "", port=int(port or 0),
+                            module=module,
+                            proof=f"login verified {pair} - {proof}"))
+                        self.run.record_activity(
+                            "brute", f"{ip}:{port} {service} login verified {pair} "
+                                     f"(no session)")
                     return
                 creds, sessions = self.msf.brute_service(
                     service, module, ip, port, user_file, pass_file)
