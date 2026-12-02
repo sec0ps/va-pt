@@ -377,6 +377,15 @@ BRUTE_PORT_PEERS = {139: frozenset({445}), 445: frozenset({139})}
 # credential they are and never recorded as a session on the run.
 EXEC_SESSION_TYPES = frozenset({"shell", "meterpreter", "powershell"})
 
+# A seeded login-opener is fired with one already-verified credential against a
+# session-capable service, so the protocol-client session it opens (ssh, ftp,
+# telnet) IS the deliverable, not an incidental credential echo. The opener path
+# alone widens the kept set to these; the global EXEC_SESSION_TYPES is unchanged,
+# so exploit-opened protocol-client sessions keep their old credential-only
+# semantics.
+BRUTE_OPENER_SESSION_TYPES = EXEC_SESSION_TYPES | frozenset({"ssh", "ftp",
+                                                             "telnet"})
+
 
 # Fire dispositions. session/no_session/error are outcomes of a real attempt;
 # these three are decided before or instead of one. DEFERRED means the module
@@ -1486,19 +1495,84 @@ class MsfClient:
                 except Exception:
                     pass
 
-    def _brute_sessions_for(self, login_module, rhost, creds, port=0):
+    def brute_service_seeded(self, service, login_module, rhost, port,
+                             username, password):
+        """Convert one already-verified credential into a session on a
+        session-capable service (ssh/ftp/telnet). No guessing: USERNAME and
+        PASSWORD are set to the exact recovered pair, BLANK_PASSWORDS and
+        USER_AS_PASS off, THREADS 1, so this is a single authentication attempt
+        that completes in seconds rather than a cartesian walk against a timeout.
+        CreateSession true so the login opens a real session, and the opener keeps
+        the ssh/ftp/telnet session type via BRUTE_OPENER_SESSION_TYPES. An empty
+        recovered password is expressed as BLANK_PASSWORDS with PASSWORD unset.
+        Returns (list[Credential], list[Session]) the same shape as brute_service.
+        NSE owns credential discovery for these services; this only lands the
+        session NSE cannot open."""
+        self._activity("msf", f"seeded login {login_module} @ {rhost}:{port}")
+        cid = None
+        try:
+            console = self._client.consoles.console()
+            cid = console.cid
+            lines = [f"use {login_module}", f"set RHOSTS {rhost}"]
+            if port:
+                lines.append(f"set RPORT {int(port)}")
+            lines.append(f"set USERNAME {username}")
+            if password:
+                lines += ["set BLANK_PASSWORDS false", f"set PASSWORD {password}"]
+            else:
+                lines.append("set BLANK_PASSWORDS true")
+            lines += [
+                "set USER_AS_PASS false",
+                "set STOP_ON_SUCCESS true",
+                "set CreateSession true",
+                "set VERBOSE false",
+                "set THREADS 1",
+                "run",
+            ]
+            data = self._console_run(console, "\n".join(lines) + "\n",
+                                     self.cfg.brute_timeout)
+            creds = _parse_brute_creds(data, service, port, login_module)
+            # The pair is known good even when the module's success line is phrased
+            # so _parse_brute_creds misses it; fall back to the seed so the session
+            # below still links to a credential.
+            if not creds:
+                creds = [Credential(service=service or "", port=int(port or 0),
+                                    username=username, password=password or "",
+                                    module=login_module)]
+            sessions = self._brute_sessions_for(
+                login_module, rhost, creds, port,
+                keep_types=BRUTE_OPENER_SESSION_TYPES)
+            logger.info("seeded login %s @ %s:%s -> %d session(s)",
+                        login_module, rhost, port, len(sessions))
+            return creds, sessions
+        except Exception as e:
+            logger.warning("seeded login error %s on %s: %s",
+                           login_module, rhost, e)
+            return [], []
+        finally:
+            if cid is not None:
+                try:
+                    self._client.consoles.destroy(cid)
+                except Exception:
+                    pass
+
+    def _brute_sessions_for(self, login_module, rhost, creds, port=0,
+                            keep_types=None):
         """Sessions this login scanner opened on rhost, read from the session list
         by (via_exploit, host) rather than scraped from console output. MSF
         broadcasts the 'session N opened' event to every console reading at once,
         so with a wide brute pool output scraping counts other modules' sessions;
         the session list attributes each session to the module and host that
         created it. Brute targets are deduped per (host, module), so this pair is
-        unique to this call. Only session types in EXEC_SESSION_TYPES are kept; a
-        protocol-client session (smb_login's smb session, the db logins) is the
-        credential already parsed from the console output and is not a compromise,
-        so it is dropped here and its credential stays unlinked. Found credentials
-        are linked to the kept sessions in id order (a login scanner only opens a
+        unique to this call. Only session types in keep_types are kept (defaults to
+        EXEC_SESSION_TYPES for the discovery brute); a protocol-client session
+        (smb_login's smb session, the db logins) is the credential already parsed
+        from the console output and is not a compromise, so it is dropped here and
+        its credential stays unlinked. The seeded opener passes a wider keep_types
+        so the ssh/ftp/telnet session it opens is retained. Found credentials are
+        linked to the kept sessions in id order (a login scanner only opens a
         session on success)."""
+        keep = keep_types or EXEC_SESSION_TYPES
         try:
             live = self._client.sessions.list or {}
         except Exception:
@@ -1512,7 +1586,7 @@ class MsfClient:
             if host != rhost:
                 continue
             stype = str(meta.get("type", "")).strip().lower()
-            if stype not in EXEC_SESSION_TYPES:
+            if stype not in keep:
                 logger.info("brute %s @ %s:%s opened a '%s' session; recording the "
                             "credential only, not a session",
                             login_module, rhost, port, stype or "unknown")
@@ -1986,6 +2060,23 @@ def login_module_for(service_name, port):
         if mod:
             return mod
     return _LOGIN_PORTS.get(int(port) if port else 0, "")
+
+
+# Login scanners that open a real interactive session on success. These are the
+# only ones the engine runs as a seeded opener (one verified credential into a
+# session); every other login scanner opens a protocol-client session that is a
+# credential result, not a compromise, so there is nothing for an opener to land.
+_SESSION_CAPABLE_LOGINS = frozenset({
+    "auxiliary/scanner/ssh/ssh_login",
+    "auxiliary/scanner/ftp/ftp_login",
+    "auxiliary/scanner/telnet/telnet_login",
+})
+
+
+def is_session_capable_login(login_module):
+    """True when this login scanner opens an interactive session on success, so a
+    seeded opener is worth firing against it."""
+    return login_module in _SESSION_CAPABLE_LOGINS
 
 
 # nmap service name (lowercased) -> unauthenticated/misconfiguration auxiliary
