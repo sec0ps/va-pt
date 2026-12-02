@@ -2079,6 +2079,23 @@ def is_session_capable_login(login_module):
     return login_module in _SESSION_CAPABLE_LOGINS
 
 
+MYSQL_LOGIN_MODULE = "auxiliary/scanner/mysql/mysql_login"
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
+
+
+def mysql_handshake_safe(version):
+    """True only when a MySQL version banner is 5.5 or newer. Metasploit 6.3+
+    replaced the mysql gem with Rex::Proto::MySQL, which mishandles the pre-4.1
+    handshake and aborts with scramble_length(0) != length of scramble(21) before
+    testing any credential, so mysql_login recovers nothing against a pre-5.5
+    server. An absent or unparseable banner is treated as unsafe, so NSE owns the
+    recovery rather than the engine firing a module that cannot authenticate."""
+    m = _VERSION_RE.search(version or "")
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2))) >= (5, 5)
+
+
 # nmap service name (lowercased) -> unauthenticated/misconfiguration auxiliary
 # modules that prove access with no credentials. They run and report; MSF's [+]
 # lines are the proof. Curated to well-known stock modules; extend per site.
