@@ -197,7 +197,7 @@ from scanner import Scanner, ScanConfig, NmapError
 from msf import (MsfClient, MsfConfig, RANK_VALUES, BRUTE_USER_SEED,
                  BRUTE_PASS_SEED, DEFERRED_BRUTE_PORTS, BRUTE_PORT_PEERS,
                  FIRE_DEFERRED, FIRE_REJECTED, login_module_for, locate_wordlist,
-                 write_builtin_wordlists)
+                 write_builtin_wordlists, is_session_capable_login)
 from system import (preflight, PreflightError, FirewallManager, MsfdManager,
                     find_msfrpcd, resolve_run_as, resolve_iface_ip)
 
@@ -619,8 +619,11 @@ class Orchestrator:
             # host the per-host attack left clean. Seeded passes are targeted and
             # skip brute.
             if not self._stop.is_set() and not self.seeded:
-                self._brute_phase(display)
+                # NSE owns credential discovery and runs first; the msf brute then
+                # seeds those creds into session openers on ssh/ftp/telnet and
+                # discovery-brutes only the services NSE does not cover.
                 self._nse_brute_phase(display)
+                self._brute_phase(display)
                 self._reconcile_after_brute()
                 self._refire_phase()
             # Verification runs only after all exploitation has settled, and never
@@ -1033,20 +1036,29 @@ class Orchestrator:
     # -- brute phase --
 
     def _brute_phase(self, display):
-        """One global credential-brute phase after the fire pipeline drains. Brutes
-        every accessible service on every live host with an MSF login scanner,
-        fanned across the brute pool, stop-on-first-success per service. Runs
-        regardless of exploit outcome: a working credential is its own finding,
-        and session-capable services open shells alongside the exploit sessions."""
+        """The msf brute phase, run after _nse_brute_phase has already recovered
+        what NSE can. Two kinds of target, both fanned across the brute pool. A
+        seed target is a session-capable service (ssh/ftp/telnet) on which NSE
+        recovered a credential and no session yet exists; it fires a single
+        verified login to open the session NSE cannot. A discover target is a
+        service with an msf login scanner that NSE does not cover (redis and the
+        tail); it keeps the wordlist-fed stop-on-first-success brute. A service NSE
+        covers but cannot open a session for is left to NSE, not re-guessed here."""
         targets = self._brute_targets()
         if not targets:
             return
         self.run.set_phase("brute")
-        user_file, pass_file, _ = self._resolve_wordlists()
+        discover = [t for t in targets if t[0] == "discover"]
+        seed = [t for t in targets if t[0] == "seed"]
+        user_file, pass_file = "", ""
+        if discover:
+            user_file, pass_file, _ = self._resolve_wordlists()
         self.run.record_activity(
-            "brute", f"brute phase: {len(targets)} service(s), "
-                     f"users={os.path.basename(user_file)} "
-                     f"passwords={os.path.basename(pass_file)}")
+            "brute", f"brute phase: {len(seed)} seeded opener(s), "
+                     f"{len(discover)} discovery brute(s)"
+                     + (f", users={os.path.basename(user_file)} "
+                        f"passwords={os.path.basename(pass_file)}"
+                        if discover else ""))
         self._brute_pool = ThreadPoolExecutor(
             max_workers=self.cfg.brute_workers, thread_name_prefix="brute")
         try:
@@ -1239,10 +1251,16 @@ class Orchestrator:
                     pass
 
     def _brute_targets(self):
-        """One (ip, service, login_module, port) per distinct login scanner on each
-        live host, so SMB on 139/445 is bruted once. Ports in DEFERRED_BRUTE_PORTS
-        sort last, so a host offering both SMB ports is bruted on 445 and 139 is
-        only reached when it is the sole SMB port."""
+        """Classify each distinct login scanner on each live host into one of:
+        a seed target ("seed", ip, service, module, port, cred) for a
+        session-capable service NSE already cracked and no session holds, carrying
+        the recovered Credential; a discovery target ("discover", ip, service,
+        module, port, None) for a service NSE does not cover; or nothing. SMB on
+        139/445 is still claimed once, 139 only when it is the sole SMB port. A
+        port already holding a session is never a target. NSE has run by now, so a
+        session-capable service with no recovered credential is NSE's miss to own,
+        not an invitation to guess; and a service NSE covers but cannot open a
+        session for is left to NSE rather than re-bruted here."""
         skip = (HostState.DOWN, HostState.QUEUED)
         targets = []
         for host in self.run.snapshot_hosts():
@@ -1250,10 +1268,11 @@ class Orchestrator:
                 continue
             if host.state == HostState.UNREACHABLE:
                 continue
-            # Skip a port we already own (session) or already cracked
-            # (credential); no reason to brute it again.
-            sessioned = ({s.port for s in host.sessions if s.port}
-                         | {c.port for c in host.credentials if c.port})
+            sessioned = {s.port for s in host.sessions if s.port}
+            creds_by_port = {}
+            for c in host.credentials:
+                if c.port:
+                    creds_by_port.setdefault(c.port, c)
             seen = set()
             for svc in sorted(host.services,
                               key=lambda s: (s.port in DEFERRED_BRUTE_PORTS,
@@ -1262,25 +1281,55 @@ class Orchestrator:
                 if not module or module in seen:
                     continue
                 # Claim the scanner on its preferred port whether or not that port
-                # is bruted, so a port we already own cannot push the brute onto a
-                # deferred fallback port (owning SMB on 445 must not send the brute
-                # to 139).
+                # is used, so a port we already own cannot push selection onto a
+                # deferred fallback port (owning SMB on 445 must not send it to 139).
                 seen.add(module)
                 if svc.port in sessioned:
-                    continue  # already own a shell or credential here
-                targets.append((host.ip, svc.name or "", module, svc.port))
+                    continue  # already own a session here
+                name = svc.name or ""
+                if is_session_capable_login(module):
+                    cred = creds_by_port.get(svc.port)
+                    if cred is not None:
+                        targets.append(("seed", host.ip, name, module,
+                                        svc.port, cred))
+                    # no cred: NSE owns discovery and missed; do not guess.
+                    continue
+                if svc.port in creds_by_port:
+                    continue  # already cracked, a non-opening login adds nothing
+                if self.scanner.nse_covers(svc, self._verify_catalog):
+                    continue  # NSE owns discovery for this service
+                targets.append(("discover", host.ip, name, module,
+                                svc.port, None))
         return targets
 
     def _brute_wrapper(self, target, user_file, pass_file):
         if self._stop.is_set():
             return
-        ip, service, module, port = target
+        mode, ip, service, module, port, cred = target
         if not self._alive(ip):
             logger.info("brute: skipping %s:%s (unreachable)", ip, port)
             return
-        self.run.set_host_op(ip, f"credential brute {module} at {ip}:{port}")
+        if mode == "seed":
+            self.run.set_host_op(
+                ip, f"seeded login {module} at {ip}:{port}")
+        else:
+            self.run.set_host_op(
+                ip, f"credential brute {module} at {ip}:{port}")
         with self.run.worker_slot():
             try:
+                if mode == "seed":
+                    # Credential is already recorded by the NSE phase; the opener
+                    # only lands the session, so add sessions and leave the cred.
+                    _, sessions = self.msf.brute_service_seeded(
+                        service, module, ip, port, cred.username, cred.password)
+                    for s in sessions:
+                        self.run.add_session(ip, s)
+                    if sessions:
+                        self.run.record_activity(
+                            "brute", f"{ip}:{port} {service} session opened from "
+                                     f"recovered cred {cred.username}:"
+                                     f"{cred.password or '(blank)'}")
+                    return
                 creds, sessions = self.msf.brute_service(
                     service, module, ip, port, user_file, pass_file)
                 for c in creds:
