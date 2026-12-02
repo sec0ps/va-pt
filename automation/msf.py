@@ -383,8 +383,9 @@ EXEC_SESSION_TYPES = frozenset({"shell", "meterpreter", "powershell"})
 # alone widens the kept set to these; the global EXEC_SESSION_TYPES is unchanged,
 # so exploit-opened protocol-client sessions keep their old credential-only
 # semantics.
-BRUTE_OPENER_SESSION_TYPES = EXEC_SESSION_TYPES | frozenset({"ssh", "ftp",
-                                                             "telnet"})
+BRUTE_OPENER_SESSION_TYPES = EXEC_SESSION_TYPES | frozenset({
+    "ssh", "ftp", "telnet", "mysql", "postgresql", "mssql", "smb", "vnc",
+    "ldap", "winrm"})
 
 
 # Fire dispositions. session/no_session/error are outcomes of a real attempt;
@@ -1497,17 +1498,17 @@ class MsfClient:
 
     def brute_service_seeded(self, service, login_module, rhost, port,
                              username, password):
-        """Convert one already-verified credential into a session on a
-        session-capable service (ssh/ftp/telnet). No guessing: USERNAME and
-        PASSWORD are set to the exact recovered pair, BLANK_PASSWORDS and
-        USER_AS_PASS off, THREADS 1, so this is a single authentication attempt
-        that completes in seconds rather than a cartesian walk against a timeout.
-        CreateSession true so the login opens a real session, and the opener keeps
-        the ssh/ftp/telnet session type via BRUTE_OPENER_SESSION_TYPES. An empty
-        recovered password is expressed as BLANK_PASSWORDS with PASSWORD unset.
-        Returns (list[Credential], list[Session]) the same shape as brute_service.
-        NSE owns credential discovery for these services; this only lands the
-        session NSE cannot open."""
+        """Prove access with one already-recovered credential by logging in. No
+        guessing: USERNAME and PASSWORD are the exact recovered pair, BLANK_PASSWORDS
+        and USER_AS_PASS off, THREADS 1, so this is a single authentication attempt
+        that completes in seconds. CreateSession true so a service that opens a
+        session (ssh, telnet, the db and smb logins) does, kept via
+        BRUTE_OPENER_SESSION_TYPES. A service that authenticates without a session
+        (ftp has no session type in msf) still proves access, returned as a proof
+        line. An empty password is expressed as BLANK_PASSWORDS with PASSWORD unset.
+        Returns (list[Session], proof) where proof is the module's success line when
+        the login was verified without opening a session, else "". The credential
+        is already on record from the discovery phase, so it is not re-added here."""
         self._activity("msf", f"seeded login {login_module} @ {rhost}:{port}")
         cid = None
         try:
@@ -1532,9 +1533,6 @@ class MsfClient:
             data = self._console_run(console, "\n".join(lines) + "\n",
                                      self.cfg.brute_timeout)
             creds = _parse_brute_creds(data, service, port, login_module)
-            # The pair is known good even when the module's success line is phrased
-            # so _parse_brute_creds misses it; fall back to the seed so the session
-            # below still links to a credential.
             if not creds:
                 creds = [Credential(service=service or "", port=int(port or 0),
                                     username=username, password=password or "",
@@ -1542,13 +1540,17 @@ class MsfClient:
             sessions = self._brute_sessions_for(
                 login_module, rhost, creds, port,
                 keep_types=BRUTE_OPENER_SESSION_TYPES)
-            logger.info("seeded login %s @ %s:%s -> %d session(s)",
-                        login_module, rhost, port, len(sessions))
-            return creds, sessions
+            # No session (e.g. ftp): the login still proves access if the module
+            # reported success. Report it as a proof line for an access finding.
+            proof = "" if sessions else _login_proof(data)
+            logger.info("seeded login %s @ %s:%s -> %d session(s)%s",
+                        login_module, rhost, port, len(sessions),
+                        " verified" if (proof and not sessions) else "")
+            return sessions, proof
         except Exception as e:
             logger.warning("seeded login error %s on %s: %s",
                            login_module, rhost, e)
-            return [], []
+            return [], ""
         finally:
             if cid is not None:
                 try:
@@ -2178,6 +2180,20 @@ def write_builtin_wordlists():
         return path
 
     return _write(_BUILTIN_USERS), _write(_BUILTIN_PASSWORDS)
+
+
+def _login_proof(data):
+    """The module's own success line from a seeded login's output, as one-line
+    proof of verified access when no session was opened (ftp). Returns the first
+    line carrying a Success or Login Successful marker, trimmed of the MSF prefix,
+    or "" when the login did not report success."""
+    for line in data.splitlines():
+        if _BRUTE_SUCCESS_RE.search(line) or _BRUTE_SUCCESS_ALT_RE.search(line):
+            text = line.strip()
+            if "] " in text:
+                text = text.split("] ", 1)[1].strip()
+            return text
+    return ""
 
 
 def _parse_brute_creds(data, service, port, module):
