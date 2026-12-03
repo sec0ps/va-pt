@@ -884,7 +884,7 @@ class Orchestrator:
                                                     abort=abort)
             self.run.update_candidate_fire(ip, cand.module, status, detail)
             if session is not None:
-                self.run.add_session(ip, session)
+                self._add_session(ip, session)
                 return
 
     def _skip_rest(self, ip, cands):
@@ -1223,7 +1223,7 @@ class Orchestrator:
                         break
                     self.run.update_candidate_fire(ip, cand.module, status, detail)
                     if session is not None:
-                        self.run.add_session(ip, session)
+                        self._add_session(ip, session)
                         sessioned.add(cand.port)
                         self.run.record_activity(
                             "refire", f"{ip}:{cand.port} {cand.module} landed with "
@@ -1355,7 +1355,7 @@ class Orchestrator:
                         service, module, ip, port, cred.username, cred.password)
                     pair = f"{cred.username}:{cred.password or '(blank)'}"
                     for s in sessions:
-                        self.run.add_session(ip, s)
+                        self._add_session(ip, s)
                     if sessions:
                         self.run.record_activity(
                             "brute", f"{ip}:{port} {service} session opened from "
@@ -1377,7 +1377,7 @@ class Orchestrator:
                         "brute", f"{ip}:{port} {service} cred "
                                  f"{c.username}:{c.password or '(blank)'}")
                 for s in sessions:
-                    self.run.add_session(ip, s)
+                    self._add_session(ip, s)
             except Exception as e:
                 logger.exception("brute failed for %s:%s (%s)", ip, port, service)
                 self.run.record_activity("brute", f"{ip}:{port} brute error: {e}")
@@ -1519,9 +1519,26 @@ class Orchestrator:
         except Exception:
             logger.exception("msfrpcd disposition in teardown failed")
 
+    def _add_session(self, ip, session):
+        """Record a new session with its read-only proof already captured, so the
+        evidence is in the checkpoint while the run is still going (a console
+        watching the run can report the compromise with proof) and survives a
+        session that dies before teardown. Best effort: a failed capture records
+        the session without proof and teardown tries again."""
+        if not session.proof:
+            host = self.run.host_copy(ip)
+            try:
+                session.proof = self.msf.capture_proof(
+                    session.session_id, host.os_match if host else "") or ""
+            except Exception as e:
+                logger.warning("proof capture failed for session %s on %s: %s",
+                               session.session_id, ip, e)
+        self.run.add_session(ip, session)
+
     def _release_sessions(self):
         """Prove and release every open session (release_msfrpcd). For each session
-        the run recorded, run read-only proof-of-execution commands, store the output
+        the run recorded, keep the proof captured when it opened or run the read-only
+        proof-of-execution commands now if that capture failed, store the output
         and a released-at timestamp on the session so the finding carries the
         evidence, then kill the session. Access is not preserved in this mode; the
         recorded proof is the deliverable. Best effort per session so one unreachable
@@ -1530,12 +1547,13 @@ class Orchestrator:
         for host in self.run.snapshot_hosts():
             for s in host.sessions:
                 sid = s.session_id
-                proof = ""
-                try:
-                    proof = self.msf.capture_proof(sid, host.os_match)
-                except Exception as e:
-                    logger.warning("proof capture failed for session %s on %s: %s",
-                                   sid, host.ip, e)
+                proof = s.proof or ""
+                if not proof:
+                    try:
+                        proof = self.msf.capture_proof(sid, host.os_match)
+                    except Exception as e:
+                        logger.warning("proof capture failed for session %s on %s: %s",
+                                       sid, host.ip, e)
                 self.run.set_session_proof(host.ip, sid, proof, time.time())
                 try:
                     self.msf.session_stop(sid)
