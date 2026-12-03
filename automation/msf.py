@@ -707,6 +707,14 @@ class MsfClient:
             # auxiliary/server/* stands up a listener on our side (credential
             # capture, rogue services); it never tests the target.
             return False
+        if mtype == "auxiliary" and len(segs) > 1 and segs[1] == "admin":
+            # auxiliary/admin/* acts on the target rather than testing it: the
+            # Zerologon admin module resets a domain controller's machine account
+            # password, the UPnP one rewrites a device's port mappings. Never fired
+            # unattended; detection of the same flaws lives in check-only paths.
+            return False
+        if full in _NEVER_RUN:
+            return False
         if "local" in segs:
             # local priv-esc modules need an existing SESSION; they are not remote
             # entry points and only block with "unset required: SESSION" if fired.
@@ -1634,20 +1642,26 @@ class MsfClient:
             lines.append("run")
             data = self._console_run(console, "\n".join(lines) + "\n",
                                      self.cfg.aux_timeout)
-            access = []
-            seen = set()
+            hits = []
             for raw in data.splitlines():
                 ln = _ANSI.sub("", raw).strip()
                 if not ln.startswith("[+]"):
                     continue
                 proof = ln[3:].strip()[:200]
-                if not proof or proof in seen:
-                    continue
-                seen.add(proof)
+                if proof and proof not in hits:
+                    hits.append(proof)
+            # one module run against one port is one finding however many [+] lines
+            # it printed; the lines are its proof, capped so a chatty module cannot
+            # turn one observation into hundreds of findings
+            access = []
+            if hits:
+                proof = "\n".join(hits[:_AUX_PROOF_LINES])
+                if len(hits) > _AUX_PROOF_LINES:
+                    proof += f"\n... {len(hits) - _AUX_PROOF_LINES} more line(s)"
                 access.append(Access(
                     service=service_name or "", port=int(port) if port else 0,
                     module=candidate.module, proof=proof))
-            detail = (f"{len(access)} positive finding(s)" if access
+            detail = (f"1 positive finding ({len(hits)} line(s))" if hits
                       else "no access")
             logger.info("aux %s @ %s:%s -> %s", candidate.module, rhost, port,
                         detail)
@@ -2107,18 +2121,24 @@ def mysql_handshake_safe(version):
     return (int(m.group(1)), int(m.group(2))) >= (5, 5)
 
 
+# Search-matched modules that are never run: soap_xml guesses SOAP action names
+# one request at a time and reports every answered request, even HTTP 500, as a
+# hit; it proves nothing and floods the device it is pointed at.
+_NEVER_RUN = frozenset({"auxiliary/scanner/http/soap_xml"})
+# [+] lines kept as the proof of one auxiliary module run.
+_AUX_PROOF_LINES = 10
+
 # nmap service name (lowercased) -> unauthenticated/misconfiguration auxiliary
 # modules that prove access with no credentials. They run and report; MSF's [+]
 # lines are the proof. Curated to well-known stock modules; extend per site.
+# smb_enumshares is deliberately absent: it prints share names with no tested
+# permission, and a list of names is not access.
 _UNAUTH_MODULES = {
     "ftp": ["auxiliary/scanner/ftp/anonymous"],
     "microsoft-ds": ["auxiliary/scanner/smb/smb_ms17_010",
-                     "auxiliary/scanner/smb/smb_enumshares",
                      "auxiliary/scanner/smb/smb_enumusers"],
-    "netbios-ssn": ["auxiliary/scanner/smb/smb_ms17_010",
-                    "auxiliary/scanner/smb/smb_enumshares"],
-    "smb": ["auxiliary/scanner/smb/smb_ms17_010",
-            "auxiliary/scanner/smb/smb_enumshares"],
+    "netbios-ssn": ["auxiliary/scanner/smb/smb_ms17_010"],
+    "smb": ["auxiliary/scanner/smb/smb_ms17_010"],
     "redis": ["auxiliary/scanner/redis/redis_server"],
     "mongodb": ["auxiliary/scanner/mongodb/mongodb_login"],
     "elasticsearch": ["auxiliary/scanner/elasticsearch/indices_enum"],
@@ -2132,10 +2152,8 @@ _UNAUTH_MODULES = {
 # Port fallback when the nmap service name is unrecognized.
 _UNAUTH_PORTS = {
     21: ["auxiliary/scanner/ftp/anonymous"],
-    445: ["auxiliary/scanner/smb/smb_ms17_010",
-          "auxiliary/scanner/smb/smb_enumshares"],
-    139: ["auxiliary/scanner/smb/smb_ms17_010",
-          "auxiliary/scanner/smb/smb_enumshares"],
+    445: ["auxiliary/scanner/smb/smb_ms17_010"],
+    139: ["auxiliary/scanner/smb/smb_ms17_010"],
     6379: ["auxiliary/scanner/redis/redis_server"],
     27017: ["auxiliary/scanner/mongodb/mongodb_login"],
     9200: ["auxiliary/scanner/elasticsearch/indices_enum"],
