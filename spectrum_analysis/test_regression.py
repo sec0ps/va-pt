@@ -58,6 +58,31 @@ from iq_replay import IQRecorder, ReplaySource
 from sdr_capture import CaptureBlock
 from store import Store
 
+def _png() -> bytes:
+    """A valid two by two image, built by hand so the test needs no imaging package."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    rows = b"".join(b"\x00" + b"\x40\x80\xc0" * 2 for _ in range(2))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def _docx_text(path: str):
+    """All text in a document, tables included, and its picture count."""
+    from docx import Document
+    document = Document(path)
+    parts = [p.text for p in document.paragraphs]
+    for table in document.tables:
+        for row in table.rows:
+            parts += [cell.text for cell in row.cells]
+    return "\n".join(parts), len(document.inline_shapes)
+
+
 # A known channel centre per region, with the name the operator should be shown.
 KNOWN_CHANNELS = (
     ("us_handheld", 462_562_500, "FRS 1"),
@@ -232,16 +257,27 @@ def test_activity_summary_and_exports():
 
         markers_csv = os.path.join(folder, "m.csv")
         activity_csv = os.path.join(folder, "a.csv")
-        page = os.path.join(folder, "r.html")
+        page = os.path.join(folder, "r.docx")
         assert report.export_markers_csv(store, markers_csv) == 1
         assert report.export_activity_csv(store, activity_csv) == 3
-        report.export_html(store, page, image_png=b"png")
+        gate = store.list_markers()[0]["id"]
+        store.save_screenshot(_png(), "gate", marker_id=gate)
+        store.save_screenshot(_png(), "shift change")
+        store.save_screenshot(b"not an image", "damaged")
+        report.export_docx(store, page, image_png=_png())
         with open(activity_csv, encoding="utf-8") as handle:
             text = handle.read()
         assert "476.425" in text and "1970-01-01T00:01:40Z" in text and "Sydney" in text
-        with open(page, encoding="utf-8") as handle:
-            text = handle.read()
-        assert "UHF CB 1" in text and "north gate" in text and "data:image/png" in text
+        text, pictures = _docx_text(page)
+        assert "UHF CB 1" in text and "north gate" in text and "Sydney" in text
+        assert "shift change" in text and "could not be embedded" in text
+        # The marker's picture, one loose capture, and the display at export. The
+        # damaged one is reported in the text instead of stopping the report.
+        assert pictures == 3
+        # A marker takes its picture with it when it is deleted.
+        store.delete_marker(gate)
+        assert [s["caption"] for s in store.list_screenshots()] == ["shift change", "damaged"]
+        assert store.list_sessions()[0]["screenshot_count"] == 2
         store.close()
 
 
@@ -284,7 +320,7 @@ def test_baseline_flags_and_maps():
         store.clear_flag(report.flag_for(cb, flags)["id"])
         assert report.flag_for(cb, store.list_flags()) is None
 
-        geo, kml, page = (os.path.join(folder, n) for n in ("a.geojson", "a.kml", "r.html"))
+        geo, kml, page = (os.path.join(folder, n) for n in ("a.geojson", "a.kml", "r.docx"))
         assert report.export_geojson(store, geo) == 2
         assert report.export_kml(store, kml) == 2
         with open(geo, encoding="utf-8") as handle:
@@ -294,9 +330,8 @@ def test_baseline_flags_and_maps():
         assert points[433.92] == [151.20, -33.80]
         with open(kml, encoding="utf-8") as handle:
             assert "151.220000,-33.820000" in handle.read()
-        report.export_html(store, page)
-        with open(page, encoding="utf-8") as handle:
-            text = handle.read()
+        report.export_docx(store, page)
+        text, _ = _docx_text(page)
         assert "Compared with baseline monday" in text and "Not heard this session, 1" in text
         store.close()
 

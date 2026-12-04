@@ -121,6 +121,17 @@ CREATE TABLE IF NOT EXISTS flags (
     created_at  REAL    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS screenshots (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  INTEGER NOT NULL,
+    marker_id   INTEGER,
+    caption     TEXT    DEFAULT '',
+    created_at  REAL    NOT NULL,
+    png         BLOB    NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (marker_id)  REFERENCES markers(id)  ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_markers_session ON markers(session_id);
 CREATE INDEX IF NOT EXISTS idx_markers_center  ON markers(session_id, center_hz);
 CREATE INDEX IF NOT EXISTS idx_events_session  ON events(session_id, first_seen);
@@ -476,6 +487,40 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def save_screenshot(self, png: bytes, caption: str = "",
+                        marker_id: Optional[int] = None) -> int:
+        """Keep a capture of the display with the session.
+
+        Stored in the database rather than as loose files, so the pictures travel
+        with the session when the database is copied and cannot be separated from
+        the markers they belong to. One tied to a marker is removed with it.
+        """
+        if self.session_id is None:
+            raise RuntimeError("no active session, call start_session first")
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO screenshots (session_id, marker_id, caption, created_at, png) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (self.session_id, marker_id, caption, time.time(), sqlite3.Binary(png)))
+            self._conn.commit()
+            return int(cursor.lastrowid)
+
+    def list_screenshots(self, session_id: Optional[int] = None) -> List[Dict]:
+        """A session's captures, oldest first, each with its image bytes."""
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM screenshots WHERE session_id = ? ORDER BY created_at ASC",
+                (int(target),)).fetchall()
+        return [dict(row, png=bytes(row["png"])) for row in rows]
+
+    def delete_screenshot(self, screenshot_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM screenshots WHERE id = ?", (int(screenshot_id),))
+            self._conn.commit()
+
     def list_flags(self) -> List[Dict]:
         """Every watched and ignored frequency.
 
@@ -510,7 +555,9 @@ class Store:
             rows = self._conn.execute(
                 "SELECT s.*, "
                 "(SELECT COUNT(*) FROM markers m WHERE m.session_id = s.id) AS marker_count, "
-                "(SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) AS event_count "
+                "(SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) AS event_count, "
+                "(SELECT COUNT(*) FROM screenshots p WHERE p.session_id = s.id) "
+                "AS screenshot_count "
                 "FROM sessions s ORDER BY s.started_at DESC"
             ).fetchall()
         return [dict(row) for row in rows]

@@ -63,7 +63,7 @@ from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDockWidget, QFileDialog, QFormLayout, QProgressBar, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QDockWidget, QFileDialog, QFormLayout, QInputDialog, QProgressBar, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
     QSizePolicy, QSpinBox, QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
@@ -568,7 +568,16 @@ class MainWindow(QMainWindow):
 
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
+        # Keeps the display as it looks now, with a caption, for the report.
+        self.capture_button = QPushButton("Capture")
+        self.capture_button.setFixedWidth(72)
+        self.capture_button.setToolTip(
+            "Save a picture of the display to the session. Every capture goes into "
+            "the report. Saving a marker takes one automatically.")
+        self.capture_button.clicked.connect(lambda: self._capture())
+
         top_row.addWidget(self.readout, 1)
+        top_row.addWidget(self.capture_button)
         top_row.addWidget(self.pause_button)
         layout.addLayout(top_row)
 
@@ -1631,8 +1640,9 @@ class MainWindow(QMainWindow):
         self.session_combo.clear()
         for entry in self.store.list_sessions():
             self.session_combo.addItem(
-                "{0}   {1} markers, {2} detections{3}".format(
+                "{0}   {1} markers, {2} detections, {3} captures{4}".format(
                     entry["name"], entry["marker_count"], entry["event_count"],
+                    entry["screenshot_count"],
                     "   current" if entry["id"] == self.store.session_id else ""),
                 entry["id"])
 
@@ -1720,7 +1730,7 @@ class MainWindow(QMainWindow):
         """Write the report or one of the CSV exports for the active session."""
         self.store.flush()
         session = self.store.get_session()
-        extension = {"report": "html", "kml": "kml", "geojson": "geojson"}.get(kind, "csv")
+        extension = {"report": "docx", "kml": "kml", "geojson": "geojson"}.get(kind, "csv")
         if not path:
             suggested = os.path.join(
                 os.path.dirname(os.path.abspath(self.store.path)),
@@ -1732,7 +1742,7 @@ class MainWindow(QMainWindow):
                 return
         try:
             if kind == "report":
-                report.export_html(self.store, path, image_png=self.display.capture_png())
+                report.export_docx(self.store, path, image_png=self.display.capture_png())
             elif kind == "markers":
                 report.export_markers_csv(self.store, path)
             elif kind == "activity":
@@ -1744,7 +1754,7 @@ class MainWindow(QMainWindow):
                         self, "Export",
                         "Nothing could be placed on a map. Turn on GPS, or enter a "
                         "position under Session, Details.")
-        except OSError as exc:
+        except (OSError, ImportError) as exc:
             QMessageBox.warning(self, "Export", str(exc))
             return
         self.statusBar().showMessage("exported {0}".format(path), 6000)
@@ -2070,10 +2080,26 @@ class MainWindow(QMainWindow):
             }
         self._save_marker(self._tag(dict(best)))
 
+    def _capture(self, caption: Optional[str] = None) -> None:
+        """Save a picture of the display to the session, for the report."""
+        # Taken before the caption prompt opens, so the picture is of the moment
+        # the button was pressed and not of whatever arrived while typing.
+        png = self.display.capture_png()
+        if caption is None:
+            caption, accepted = QInputDialog.getText(self, "Capture", "Caption")
+            if not accepted:
+                return
+        self.store.save_screenshot(png, caption.strip())
+        self.statusBar().showMessage("capture saved to the session", 3000)
+
     def _save_marker(self, event: Dict) -> None:
         fix = self.gps.fix()
         if fix and event.get("latitude") is None:
             event = dict(event, **fix)
+        # The display as it stands at the moment of marking, taken before the
+        # dialog opens. This is the picture that goes beside the marker in the
+        # report, and by the time the label is typed the signal may be gone.
+        png = self.display.capture_png()
         dialog = MarkerDialog(event, self)
         if dialog.exec() != QDialog.Accepted:
             return
@@ -2081,7 +2107,8 @@ class MainWindow(QMainWindow):
         if not label:
             return
         try:
-            self.store.save_marker(label, event, notes)
+            marker_id = self.store.save_marker(label, event, notes)
+            self.store.save_screenshot(png, label, marker_id=marker_id)
         except RuntimeError as exc:
             QMessageBox.warning(self, "Marker", str(exc))
             return

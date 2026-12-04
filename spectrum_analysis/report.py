@@ -39,9 +39,8 @@
 #   Cell Security LLC accept no liability for any use of this software.
 # =============================================================================
 
-"""Activity summary, CSV export, and HTML report for an engagement session."""
+"""Activity summary, CSV and map export, and the Word report for a session."""
 
-import base64
 import csv
 import html
 import json
@@ -317,28 +316,84 @@ def export_activity_csv(store, path: str, session_id: Optional[int] = None) -> i
     return len(records)
 
 
-def _table(headers: List[str], rows: List[List]) -> str:
+def _docx_table(document, headers: List[str], rows: List[List]) -> None:
+    """Add a bordered table with a header row, or a line saying there is nothing."""
     if not rows:
-        return "<p class='none'>None recorded.</p>"
-    head = "".join("<th>{0}</th>".format(html.escape(h)) for h in headers)
-    body = "".join(
-        "<tr>{0}</tr>".format("".join(
-            "<td>{0}</td>".format(html.escape(str(cell))) for cell in row))
-        for row in rows)
-    return "<table><thead><tr>{0}</tr></thead><tbody>{1}</tbody></table>".format(head, body)
+        document.add_paragraph("None recorded.")
+        return
+    table = document.add_table(rows=1, cols=len(headers))
+    table.style = "Light Grid Accent 1"
+    for cell, text in zip(table.rows[0].cells, headers):
+        cell.text = text
+    for row in rows:
+        for cell, value in zip(table.add_row().cells, row):
+            cell.text = "" if value is None else str(value)
+    # Sized down from body text. These tables run to nine columns, and at body
+    # size the frequency and time columns wrap inside their cells.
+    from docx.shared import Pt
+    for row in table.rows:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                for run in paragraph.runs:
+                    run.font.size = Pt(8)
 
 
-def export_html(store, path: str, session_id: Optional[int] = None,
-                image_png: Optional[bytes] = None) -> None:
-    """Write a self contained report for one session.
+def _docx_picture(document, png: bytes, caption: str, max_width, max_height) -> None:
+    """Add an image with its caption beneath. A damaged image is named, not fatal.
 
-    One file with no external references, so it can be mailed or attached to a
-    deliverable as it stands. The display capture is embedded rather than linked
-    for the same reason.
+    The image is scaled to fit inside both limits. Fitted to width alone, a
+    capture of a tall window is taller than what is left of the page, and Word
+    then pushes it to a page of its own, away from its heading and its caption.
     """
+    import io
+    import struct
+    try:
+        # Pixel size from the PNG header, which is all that is needed to keep
+        # the proportions.
+        pixels_wide, pixels_high = struct.unpack(">II", png[16:24])
+        width = min(int(max_width), int(max_height * pixels_wide / float(pixels_high)))
+        document.add_picture(io.BytesIO(png), width=width)
+        # Kept with the caption that follows, so the two never split.
+        document.paragraphs[-1].paragraph_format.keep_with_next = bool(caption)
+    except Exception as exc:
+        document.add_paragraph("[image could not be embedded: {0}]".format(exc))
+    if caption:
+        paragraph = document.add_paragraph(caption)
+        paragraph.runs[0].italic = True
+
+
+def export_docx(store, path: str, session_id: Optional[int] = None,
+                image_png: Optional[bytes] = None) -> None:
+    """Write the engagement report for one session as a Word document.
+
+    Landscape, because the activity table is wide and the spectrum captures are
+    wider than they are tall. Every capture taken during the session is included,
+    the ones saved with a marker beside that marker and the rest in their own
+    section, followed by the display as it stood at export.
+    """
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Inches
+
     session = store.get_session(session_id)
     records = summarize(store.list_events(session_id))
     markers = store.list_markers(session_id)
+    shots = store.list_screenshots(session_id)
+
+    document = Document()
+    section = document.sections[0]
+    section.orientation = WD_ORIENT.LANDSCAPE
+    section.page_width, section.page_height = section.page_height, section.page_width
+    for side in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+        setattr(section, side, Inches(0.75))
+    picture_width = section.page_width - section.left_margin - section.right_margin
+    # Room is left under the picture for its heading and caption on the same page.
+    picture_height = section.page_height - section.top_margin - section.bottom_margin - Inches(1.3)
+    stamp = lambda timestamp: utc_iso(timestamp).replace("T", " ").replace("Z", "")
+
+    document.add_heading("RF survey, {0}".format(session.get("name", "")), level=0)
+    document.add_paragraph("Generated {0} UTC. Red Cell Security RF Spectrum Analyzer.".format(
+        utc_iso(time.time()).replace("T", " ").replace("Z", "")))
 
     try:
         gain = json.loads(session.get("gain") or "{}")
@@ -347,7 +402,6 @@ def export_html(store, path: str, session_id: Optional[int] = None,
     position = ""
     if session.get("latitude") is not None and session.get("longitude") is not None:
         position = "{0:.5f}, {1:.5f}".format(session["latitude"], session["longitude"])
-
     facts = [
         ("Session", session.get("name", "")),
         ("Country", session.get("country", "")),
@@ -363,85 +417,77 @@ def export_html(store, path: str, session_id: Optional[int] = None,
         ("Oscillator correction", "{0:+.2f} ppm".format(session.get("ppm_correction") or 0.0)),
         ("Notes", session.get("notes", "")),
     ]
-    fact_rows = "".join(
-        "<tr><th>{0}</th><td>{1}</td></tr>".format(html.escape(k), html.escape(str(v)))
-        for k, v in facts if v not in ("", None))
+    document.add_heading("Session", level=1)
+    _docx_table(document, ["Item", "Value"],
+                [[k, v] for k, v in facts if v not in ("", None)])
 
-    activity = _table(
+    document.add_heading("Activity by frequency", level=1)
+    document.add_paragraph("{0} frequencies, {1} transmissions. {2}".format(
+        len(records), sum(r["hits"] for r in records), LEVEL_NOTE))
+    _docx_table(
+        document,
         ["Frequency MHz", "Channel", "Band", "Hits", "Airtime s", "Best SNR dB",
          "BW kHz", "First seen UTC", "Last seen UTC"],
         [["{0:.4f}".format(r["center_hz"] / 1e6), r["channel"], r["band_name"],
           r["hits"], "{0:.1f}".format(r["airtime_s"]), "{0:.1f}".format(r["best_snr_db"]),
           "{0:.1f}".format(r["occupied_bw_hz"] / 1e3),
-          utc_iso(r["first_seen"]), utc_iso(r["last_seen"])] for r in records])
+          stamp(r["first_seen"]), stamp(r["last_seen"])] for r in records])
 
-    marked = _table(
+    # Comparison against the baseline session, where one is set.
+    baseline = store.get_session(session.get("baseline_id")) if session.get("baseline_id") else {}
+    if baseline:
+        delta = compare(records, summarize(store.list_events(baseline["id"])))
+        columns = ["Frequency MHz", "Channel", "Band", "Hits", "Airtime s", "Best SNR dB"]
+        rows = lambda items: [["{0:.4f}".format(r["center_hz"] / 1e6), r["channel"],
+                               r["band_name"], r["hits"], "{0:.1f}".format(r["airtime_s"]),
+                               "{0:.1f}".format(r["best_snr_db"])] for r in items]
+        document.add_heading("Compared with baseline {0}".format(baseline.get("name", "")), level=1)
+        document.add_paragraph(
+            "Baseline started {0} UTC. Hits and airtime under Not heard are the "
+            "baseline's.".format(utc_iso(baseline.get("started_at"))))
+        document.add_heading("New, {0}".format(len(delta["new"])), level=2)
+        _docx_table(document, columns, rows(delta["new"]))
+        document.add_heading("Not heard this session, {0}".format(len(delta["gone"])), level=2)
+        _docx_table(document, columns, rows(delta["gone"]))
+
+    document.add_heading("Markers", level=1)
+    _docx_table(
+        document,
         ["Label", "Frequency MHz", "Channel", "Band", "BW kHz", "SNR dB", "Class",
          "Seen UTC", "Notes"],
         [[m["label"], "{0:.6f}".format(m["center_hz"] / 1e6), m.get("channel") or "",
           m.get("band_name") or "", "{0:.1f}".format((m.get("occupied_bw_hz") or 0) / 1e3),
           "{0:.1f}".format(m.get("snr_db") or 0.0), m.get("classification") or "",
-          utc_iso(m.get("first_seen")), m.get("notes") or ""] for m in markers])
+          stamp(m.get("first_seen")), m.get("notes") or ""] for m in markers])
 
-    # Comparison against the baseline session, where one is set.
-    baseline_html = ""
-    baseline = store.get_session(session.get("baseline_id")) if session.get("baseline_id") else {}
-    if baseline:
-        delta = compare(records, summarize(store.list_events(baseline["id"])))
-        rows = lambda items: [["{0:.4f}".format(r["center_hz"] / 1e6), r["channel"],
-                               r["band_name"], r["hits"], "{0:.1f}".format(r["airtime_s"]),
-                               "{0:.1f}".format(r["best_snr_db"])] for r in items]
-        columns = ["Frequency MHz", "Channel", "Band", "Hits", "Airtime s", "Best SNR dB"]
-        baseline_html = (
-            "<h2>Compared with baseline {0}</h2>"
-            "<p class='note'>Baseline started {1} UTC. Hits and airtime under Not heard "
-            "are the baseline's.</p>"
-            "<h3>New, {2}</h3>{3}<h3>Not heard this session, {4}</h3>{5}".format(
-                html.escape(baseline.get("name", "")), utc_iso(baseline.get("started_at")),
-                len(delta["new"]), _table(columns, rows(delta["new"])),
-                len(delta["gone"]), _table(columns, rows(delta["gone"]))))
+    # The display as it stood when each marker was saved.
+    by_marker = {shot["marker_id"]: shot for shot in shots if shot["marker_id"] is not None}
+    for marker in markers:
+        shot = by_marker.get(marker["id"])
+        if shot is None:
+            continue
+        document.add_heading("{0}, {1:.6f} MHz".format(
+            marker["label"], marker["center_hz"] / 1e6), level=2)
+        _docx_picture(document, shot["png"],
+                      "Display when the marker was saved, {0} UTC. {1}".format(
+                          stamp(shot["created_at"]), marker.get("notes") or "").strip(),
+                      picture_width, picture_height)
 
-    image = ""
+    loose = [shot for shot in shots if shot["marker_id"] is None]
+    if loose:
+        document.add_heading("Captures", level=1)
+        for index, shot in enumerate(loose):
+            # A heading per capture after the first, so each picture has
+            # something to stay attached to and the caption is findable in the
+            # navigation pane.
+            if index:
+                document.add_heading(shot["caption"] or "Capture", level=2)
+            _docx_picture(document, shot["png"], "{0} UTC. {1}".format(
+                stamp(shot["created_at"]), shot["caption"] or "").strip(),
+                picture_width, picture_height)
+
     if image_png:
-        image = "<h2>Spectrum at export</h2><img alt='spectrum' src='data:image/png;base64,{0}'>".format(
-            base64.b64encode(image_png).decode("ascii"))
+        document.add_heading("Spectrum at export", level=1)
+        _docx_picture(document, image_png, "", picture_width, picture_height)
 
-    document = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>RF survey {title}</title>
-<style>
-body {{ font: 13px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
-       color: #1b1f24; margin: 32px auto; max-width: 1100px; padding: 0 20px; }}
-h1 {{ font-size: 20px; margin: 0 0 4px; }}
-h2 {{ font-size: 14px; margin: 28px 0 8px; text-transform: uppercase;
-      letter-spacing: 1px; color: #4a5361; }}
-h3 {{ font-size: 13px; margin: 16px 0 6px; }}
-table {{ border-collapse: collapse; width: 100%; }}
-th, td {{ text-align: left; padding: 5px 9px; border-bottom: 1px solid #dfe3e8;
-          vertical-align: top; }}
-thead th {{ border-bottom: 2px solid #9aa3b0; font-size: 11px; text-transform: uppercase;
-            letter-spacing: .5px; color: #4a5361; }}
-table.facts {{ width: auto; }} table.facts th {{ color: #4a5361; font-weight: 600; }}
-td {{ font-variant-numeric: tabular-nums; }}
-img {{ max-width: 100%; border: 1px solid #dfe3e8; }}
-.note, .none {{ color: #4a5361; }}
-</style></head><body>
-<h1>RF survey, {title}</h1>
-<p class="note">Generated {generated} UTC. Red Cell Security RF Spectrum Analyzer.</p>
-<h2>Session</h2><table class="facts">{facts}</table>
-<h2>Activity by frequency</h2>
-<p class="note">{count} frequencies, {hits} transmissions. {level_note}</p>
-{activity}
-{baseline}
-<h2>Markers</h2>{markers}
-{image}
-</body></html>
-""".format(
-        title=html.escape(session.get("name", "")),
-        generated=utc_iso(time.time()).replace("T", " ").replace("Z", ""),
-        facts=fact_rows, count=len(records), hits=sum(r["hits"] for r in records),
-        level_note=html.escape(LEVEL_NOTE), activity=activity, markers=marked, image=image,
-        baseline=baseline_html,
-    )
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(document)
+    document.save(path)

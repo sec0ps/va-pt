@@ -70,6 +70,7 @@ REQUIREMENTS = {
     "scipy": "scipy>=1.10",
     "PySide6": "PySide6>=6.5",
     "pyqtgraph": "pyqtgraph>=0.13",
+    "docx": "python-docx>=1.1",
 }
 
 # Optional. Absence disables the listener control link and nothing else, so a
