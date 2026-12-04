@@ -274,6 +274,22 @@ def test_activity_summary_and_exports():
         # The marker's picture, one loose capture, and the display at export. The
         # damaged one is reported in the text instead of stopping the report.
         assert pictures == 3
+        # Clips are found by marker and removed from disk with their records.
+        clip_paths = [os.path.join(folder, name) for name in ("a.iq", "b.iq", "c.iq")]
+        for clip_path in clip_paths:
+            with open(clip_path, "wb") as handle:
+                handle.write(b"iq")
+        other = store.save_marker("other", {"center_hz": 477_000_000})
+        store.save_clip(clip_paths[0], gate)
+        store.save_clip(clip_paths[1], gate)
+        store.save_clip(clip_paths[2], other)
+        os.remove(clip_paths[1])
+        assert store.remove_clips(gate) == 2
+        assert [os.path.exists(p) for p in clip_paths] == [False, False, True]
+        assert store.remove_clips() == 1 and not os.path.exists(clip_paths[2])
+        assert store.list_clips() == []
+        store.delete_marker(other)
+
         # A marker takes its picture with it when it is deleted.
         store.delete_marker(gate)
         assert [s["caption"] for s in store.list_screenshots()] == ["shift change", "damaged"]

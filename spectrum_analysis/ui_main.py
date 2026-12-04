@@ -1465,7 +1465,8 @@ class MainWindow(QMainWindow):
         clip_button = QPushButton("Record clip")
         clip_button.setToolTip(
             "Record {0:.0f} seconds of raw IQ from the sweep segment containing the "
-            "selected marker, beside the session database.".format(CLIP_SECONDS))
+            "selected marker, beside the session database. The clip is deleted with "
+            "the marker, and when a report is generated.".format(CLIP_SECONDS))
         clip_button.clicked.connect(self._record_clip)
         park_button = QPushButton("Park")
         park_button.setToolTip("Stop sweeping the plan and stay on the selected marker.")
@@ -1544,6 +1545,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Record clip", str(exc))
             return
         self.engine.set_recorder(recorder)
+        self.store.save_clip(path, marker["id"])
         self.statusBar().showMessage("recording clip to {0}".format(path), 6000)
 
     def _build_session_tab(self) -> QWidget:
@@ -1745,8 +1747,10 @@ class MainWindow(QMainWindow):
             if kind == "report":
                 report.export_docx(self.store, path, image_png=self.display.capture_png())
                 # The pictures are in the report now, so the copies held with
-                # the session are dropped. Only after the report is on disk.
+                # the session are dropped, along with the session's clip files.
+                # Only after the report is on disk.
                 self.store.clear_screenshots()
+                self._remove_clips()
                 self._load_session_view()
             elif kind == "markers":
                 report.export_markers_csv(self.store, path)
@@ -2143,8 +2147,25 @@ class MainWindow(QMainWindow):
         if row < 0:
             return
         marker_id = self.markers_table.item(row, 0).data(Qt.UserRole)
+        # Everything recorded for the marker goes with it. Its picture is removed
+        # by the database, its clip files are removed here.
+        self._remove_clips(marker_id)
         self.store.delete_marker(marker_id)
         self._refresh_markers()
+
+    def _remove_clips(self, marker_id: Optional[int] = None) -> int:
+        """Delete clip files for one marker, or for the whole session.
+
+        A clip still being written is stopped first. Deleting the file out from
+        under the recorder would leave it writing to a file with no name.
+        """
+        recorder = self.engine.recorder
+        if recorder is not None:
+            paths = {clip["path"] for clip in self.store.list_clips(marker_id)}
+            if os.path.abspath(recorder.path) in paths:
+                self.engine.set_recorder(None)
+                recorder.stop()
+        return self.store.remove_clips(marker_id)
 
     def _redraw(self) -> None:
         if self.pause_button.isChecked():

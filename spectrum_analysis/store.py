@@ -121,6 +121,15 @@ CREATE TABLE IF NOT EXISTS flags (
     created_at  REAL    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS clips (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  INTEGER NOT NULL,
+    marker_id   INTEGER,
+    path        TEXT    NOT NULL,
+    created_at  REAL    NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS screenshots (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  INTEGER NOT NULL,
@@ -515,6 +524,55 @@ class Store:
                 "SELECT * FROM screenshots WHERE session_id = ? ORDER BY created_at ASC",
                 (int(target),)).fetchall()
         return [dict(row, png=bytes(row["png"])) for row in rows]
+
+    def save_clip(self, path: str, marker_id: Optional[int] = None) -> None:
+        """Record that an IQ clip file belongs to this session, and to which marker.
+
+        The clip itself is a file beside the database. Only its location is kept
+        here, so that it can be found and removed with the marker it was
+        recorded for.
+        """
+        if self.session_id is None:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO clips (session_id, marker_id, path, created_at) VALUES (?, ?, ?, ?)",
+                (self.session_id, marker_id, os.path.abspath(path), time.time()))
+            self._conn.commit()
+
+    def list_clips(self, marker_id: Optional[int] = None,
+                   session_id: Optional[int] = None) -> List[Dict]:
+        """Clip records for one marker, or for a whole session when none is given."""
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return []
+        query, values = "SELECT * FROM clips WHERE session_id = ?", [int(target)]
+        if marker_id is not None:
+            query, values = query + " AND marker_id = ?", values + [int(marker_id)]
+        with self._lock:
+            rows = self._conn.execute(query, values).fetchall()
+        return [dict(row) for row in rows]
+
+    def remove_clips(self, marker_id: Optional[int] = None,
+                     session_id: Optional[int] = None) -> int:
+        """Delete clip files from disk along with their records. Returns how many.
+
+        A file already gone is not an error, since the operator may have moved or
+        removed it by hand. A file that exists and cannot be deleted keeps its
+        record, so it is not silently orphaned on disk.
+        """
+        removed = 0
+        for clip in self.list_clips(marker_id, session_id):
+            try:
+                if os.path.exists(clip["path"]):
+                    os.remove(clip["path"])
+            except OSError:
+                continue
+            with self._lock:
+                self._conn.execute("DELETE FROM clips WHERE id = ?", (clip["id"],))
+                self._conn.commit()
+            removed += 1
+        return removed
 
     def clear_screenshots(self, session_id: Optional[int] = None) -> int:
         """Remove every capture held for a session. Returns how many.
