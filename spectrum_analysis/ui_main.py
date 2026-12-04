@@ -100,6 +100,10 @@ MAX_ACTIVITY_ROWS = 500
 CLIP_SECONDS = 10.0
 CLIP_MAX_BYTES = 256 * 1024 * 1024
 
+# Seconds a held detection stays on the display after its transmission ends,
+# unless the operator sets otherwise.
+DEFAULT_HOLD_SECONDS = 10
+
 # How long a health warning stays up after the condition that raised it was last
 # seen. Overload and sample loss arrive in bursts, and a warning that clears
 # between two status updates is one the operator never reads.
@@ -858,6 +862,25 @@ class MainWindow(QMainWindow):
         self.hold_events_check.toggled.connect(self._apply_event_hold)
         layout.addWidget(self.hold_events_check)
 
+        hold_row = QHBoxLayout()
+        hold_row.setSpacing(6)
+        hold_caption = QLabel("Hold for")
+        hold_caption.setObjectName("value")
+        self.hold_seconds_spin = QSpinBox()
+        self.hold_seconds_spin.setRange(0, 3600)
+        self.hold_seconds_spin.setValue(DEFAULT_HOLD_SECONDS)
+        self.hold_seconds_spin.setSuffix(" s")
+        # Zero is the previous behaviour, kept as an explicit choice.
+        self.hold_seconds_spin.setSpecialValueText("until cleared")
+        self.hold_seconds_spin.setEnabled(False)
+        self.hold_seconds_spin.setToolTip(
+            "How long a detection stays drawn and clickable after its "
+            "transmission ends. Zero keeps it until cleared.")
+        self.hold_events_check.toggled.connect(self.hold_seconds_spin.setEnabled)
+        hold_row.addWidget(hold_caption)
+        hold_row.addWidget(self.hold_seconds_spin, 1)
+        layout.addLayout(hold_row)
+
         clear_row = QHBoxLayout()
         clear_row.setSpacing(6)
         clear_button = QPushButton("Clear held")
@@ -1567,6 +1590,9 @@ class MainWindow(QMainWindow):
             if self.hold_events_check.isChecked():
                 held = dict(event)
                 held["classification"] = "held"
+                # Timed from the moment it was held rather than from the event's
+                # own timestamps, which in a replay belong to the original capture.
+                held["held_at"] = time.time()
                 self._held_events[event["event_id"]] = held
                 # Oldest shed first, so a long session keeps the most recent
                 # activity rather than the first few minutes of it.
@@ -1772,6 +1798,17 @@ class MainWindow(QMainWindow):
 
         if self._activity_dirty:
             self._refresh_activity()
+
+        # Held detections past the hold time are dropped. Zero means keep them
+        # until cleared.
+        limit = self.hold_seconds_spin.value()
+        if limit and self._held_events:
+            expired = [key for key, held in self._held_events.items()
+                       if now - held["held_at"] > limit]
+            for key in expired:
+                del self._held_events[key]
+            if expired:
+                self._update_held_label()
         # Detections are committed in batches. Flushing here bounds what a power
         # loss or a killed process can cost to half a second of them.
         self.store.flush()
@@ -1788,6 +1825,7 @@ class MainWindow(QMainWindow):
         settings.setValue("display/persistence", self.persistence_check.isChecked())
         settings.setValue("display/hold_peaks", self.hold_peaks_check.isChecked())
         settings.setValue("display/hold_events", self.hold_events_check.isChecked())
+        settings.setValue("display/hold_seconds", self.hold_seconds_spin.value())
         settings.setValue("detector/threshold", self.threshold_spin.value())
         settings.setValue("detector/confirm", self.open_spin.value())
         settings.setValue("detector/reject", self.reject_check.isChecked())
@@ -1865,6 +1903,10 @@ class MainWindow(QMainWindow):
             if value is None:
                 continue
             widget.setChecked(value in (True, "true", "True", 1, "1"))
+        try:
+            self.hold_seconds_spin.setValue(int(settings.value("display/hold_seconds")))
+        except (TypeError, ValueError):
+            pass
 
     def _on_a_screen(self) -> bool:
         """Whether the window would be visible on some currently attached display."""
