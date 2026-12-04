@@ -364,6 +364,31 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def delete_events(self, channel: str, center_hz: float, tolerance_hz: float,
+                      session_id: Optional[int] = None) -> int:
+        """Remove the detections behind one activity row. Returns how many.
+
+        Matched the way the activity summary groups them, by channel name where
+        there is one and otherwise by proximity in frequency, so that deleting a
+        row removes exactly what the row was built from.
+        """
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return 0
+        with self._lock:
+            if channel:
+                cursor = self._conn.execute(
+                    "DELETE FROM events WHERE session_id = ? AND channel = ?",
+                    (int(target), channel))
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM events WHERE session_id = ? AND IFNULL(channel, '') = '' "
+                    "AND ABS(center_hz - ?) <= ?",
+                    (int(target), float(center_hz), float(tolerance_hz)))
+            self._conn.commit()
+            self._pending_events = 0
+            return int(cursor.rowcount)
+
     def save_marker(self, label: str, event: Dict, notes: str = "") -> int:
         """Persist a marker from a detector event dict.
 

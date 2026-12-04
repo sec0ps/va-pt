@@ -222,6 +222,14 @@ def test_activity_summary_and_exports():
         assert records[0]["channel"] == "UHF CB 1" and records[0]["hits"] == 3
         assert abs(records[0]["airtime_s"] - 6.0) < 1e-6 and records[0]["best_snr_db"] == 22
 
+        # Deleting a row removes exactly the detections behind it.
+        assert store.delete_events("", 430_000_500, report.ACTIVITY_MATCH_HZ) == 2
+        assert store.delete_events("UHF CB 9", 0, report.ACTIVITY_MATCH_HZ) == 0
+        assert len(report.summarize(store.list_events())) == 2
+        store.save_event({"center_hz": 430_000_000, "snr_db": 10, "first_seen": 200.0,
+                          "last_seen": 201.0, "duration_s": 1.0, "peak_dbfs": -60.0})
+        store.flush()
+
         markers_csv = os.path.join(folder, "m.csv")
         activity_csv = os.path.join(folder, "a.csv")
         page = os.path.join(folder, "r.html")

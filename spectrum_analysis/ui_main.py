@@ -1033,10 +1033,34 @@ class MainWindow(QMainWindow):
         listen_button.clicked.connect(self._listen_selected_activity)
         mark_button = QPushButton("Save marker")
         mark_button.clicked.connect(self._mark_selected_activity)
+        delete_button = QPushButton("Delete")
+        delete_button.setToolTip(
+            "Remove the selected frequency and its recorded detections from this "
+            "session. Markers are not affected.")
+        delete_button.clicked.connect(self._delete_selected_activity)
         row.addWidget(listen_button, 1)
         row.addWidget(mark_button)
+        row.addWidget(delete_button)
         layout.addLayout(row)
         return page
+
+    def _delete_selected_activity(self) -> None:
+        """Remove one activity row and the detections it was built from.
+
+        Deleted from the database as well as the table, since a row removed from
+        the table alone would return the next time the session was loaded. A
+        frequency that is still transmitting will reappear with its next
+        detection, which is correct, as that is new activity.
+        """
+        record = self._selected_activity()
+        if not record:
+            return
+        self.store.delete_events(record["channel"], record["center_hz"],
+                                 report.ACTIVITY_MATCH_HZ)
+        self._activity = [r for r in self._activity if r is not record]
+        self._refresh_activity()
+        self.statusBar().showMessage(
+            "deleted {0:.4f} MHz from activity".format(record["center_hz"] / 1e6), 3000)
 
     def _selected_activity(self) -> Optional[Dict]:
         row = self.activity_table.currentRow()
