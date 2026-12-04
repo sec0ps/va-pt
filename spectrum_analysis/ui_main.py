@@ -1066,7 +1066,13 @@ class MainWindow(QMainWindow):
         row = self.activity_table.currentRow()
         if row < 0:
             return None
-        return self.activity_table.item(row, 0).data(Qt.UserRole)
+        # The cell holds the record's position, not the record. Qt hands back a
+        # copy of any dict stored in an item, and a copy cannot be matched
+        # against the list it came from.
+        index = self.activity_table.item(row, 0).data(Qt.UserRole)
+        if index is None or not 0 <= index < len(self._activity):
+            return None
+        return self._activity[index]
 
     def _listen_selected_activity(self) -> None:
         record = self._selected_activity()
@@ -1115,7 +1121,7 @@ class MainWindow(QMainWindow):
                 SortItem(local_clock(record["last_seen"]), record["last_seen"]),
                 SortItem("{0:.0f}".format(record["best_snr_db"]), record["best_snr_db"]),
             ]
-            cells[0].setData(Qt.UserRole, record)
+            cells[0].setData(Qt.UserRole, row)
             for column, item in enumerate(cells):
                 item.setToolTip("{0}   {1:.1f} kHz wide   first heard {2}".format(
                     record["band_name"], record["occupied_bw_hz"] / 1e3,
@@ -1127,7 +1133,7 @@ class MainWindow(QMainWindow):
 
         if selected is not None:
             for row in range(table.rowCount()):
-                if table.item(row, 0).data(Qt.UserRole) is selected:
+                if self._activity[table.item(row, 0).data(Qt.UserRole)] is selected:
                     table.selectRow(row)
                     break
 
