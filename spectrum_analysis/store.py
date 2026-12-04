@@ -30,7 +30,8 @@
 #   DEALINGS IN THE SOFTWARE.
 #
 # Purpose:
-#   Persists engagement sessions and operator saved markers to SQLite.
+#   Persists engagement sessions, every detection, and operator saved markers to
+#   SQLite.
 #
 #   One engagement is one session and every marker is bound to one, which keeps
 #   observations from separate engagements apart and becomes the tenant boundary if
@@ -44,7 +45,7 @@
 #   Cell Security LLC accept no liability for any use of this software.
 # =============================================================================
 
-"""SQLite persistence for engagement sessions and operator saved markers."""
+"""SQLite persistence for engagement sessions, detections, and saved markers."""
 
 import json
 import os
@@ -53,7 +54,7 @@ import threading
 import time
 from typing import Dict, List, Optional
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -93,18 +94,62 @@ CREATE TABLE IF NOT EXISTS markers (
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      INTEGER NOT NULL,
+    center_hz       REAL    NOT NULL,
+    occupied_bw_hz  REAL,
+    peak_dbfs       REAL,
+    floor_dbfs      REAL,
+    snr_db          REAL,
+    first_seen      REAL,
+    last_seen       REAL,
+    duration_s      REAL,
+    frame_count     INTEGER,
+    classification  TEXT,
+    band_name       TEXT,
+    channel         TEXT    DEFAULT '',
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_markers_session ON markers(session_id);
 CREATE INDEX IF NOT EXISTS idx_markers_center  ON markers(session_id, center_hz);
+CREATE INDEX IF NOT EXISTS idx_events_session  ON events(session_id, first_seen);
 """
+
+# Columns added after version 1. Each is applied only where absent, so the same
+# pass upgrades a version 1 database and is a no-op on a new one. Adding a column
+# in a later version means adding a line here and nothing else.
+ADDED_COLUMNS = (
+    ("sessions", "country", "TEXT DEFAULT ''"),
+    ("sessions", "site", "TEXT DEFAULT ''"),
+    ("sessions", "operator", "TEXT DEFAULT ''"),
+    ("sessions", "antenna", "TEXT DEFAULT ''"),
+    ("sessions", "latitude", "REAL"),
+    ("sessions", "longitude", "REAL"),
+    ("markers", "channel", "TEXT DEFAULT ''"),
+)
+
+# Session fields the operator may edit after the session is open.
+SESSION_FIELDS = ("name", "preset_key", "country", "site", "operator", "antenna",
+                  "latitude", "longitude", "notes")
+
+# Uncommitted detections allowed to accumulate before a commit is forced. A busy
+# band closes events many times a second and a commit per event would put a disk
+# sync in the path of the interface thread.
+EVENT_COMMIT_BATCH = 25
 
 
 class Store:
-    """Thread safe SQLite store for sessions and markers.
+    """Thread safe SQLite store for sessions, detections, and markers.
 
     A single connection is shared behind a lock rather than opening one per
-    thread. Marker writes are operator paced and rare compared to the sweep, so
-    lock contention is not a concern, and a single connection avoids the write
-    lock conflicts that several concurrent writers would otherwise hit.
+    thread. Writes are rare compared to the sweep, so lock contention is not a
+    concern, and a single connection avoids the write lock conflicts that several
+    concurrent writers would otherwise hit.
+
+    Every timestamp is stored as seconds since the epoch, which is UTC by
+    definition. Conversion to local time happens only at display.
     """
 
     def __init__(self, path: str = "spectrum.db"):
@@ -116,6 +161,7 @@ class Store:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._pending_events = 0
         self._configure()
         self._migrate()
         self.session_id: Optional[int] = None
@@ -132,12 +178,21 @@ class Store:
             self._conn.commit()
 
     def _migrate(self) -> None:
-        """Create the schema and record its version."""
+        """Create the schema, add any columns a newer version introduced."""
         with self._lock:
             self._conn.executescript(SCHEMA)
+            for table, column, declaration in ADDED_COLUMNS:
+                present = {row["name"] for row in
+                           self._conn.execute("PRAGMA table_info({0})".format(table))}
+                if column not in present:
+                    self._conn.execute("ALTER TABLE {0} ADD COLUMN {1} {2}".format(
+                        table, column, declaration))
             row = self._conn.execute("SELECT version FROM schema_info").fetchone()
             if row is None:
-                self._conn.execute("INSERT INTO schema_info (version) VALUES (?)", (SCHEMA_VERSION,))
+                self._conn.execute("INSERT INTO schema_info (version) VALUES (?)",
+                                   (SCHEMA_VERSION,))
+            elif row["version"] < SCHEMA_VERSION:
+                self._conn.execute("UPDATE schema_info SET version = ?", (SCHEMA_VERSION,))
             self._conn.commit()
 
     def close(self) -> None:
@@ -145,6 +200,7 @@ class Store:
         if self.session_id is not None:
             self.end_session()
         with self._lock:
+            self._conn.commit()
             self._conn.close()
 
     def start_session(
@@ -154,8 +210,9 @@ class Store:
         band_plan: Optional[List[Dict]] = None,
         gain: Optional[Dict] = None,
         notes: str = "",
+        meta: Optional[Dict] = None,
     ) -> int:
-        """Open a new session and make it the active one for marker writes."""
+        """Open a new session and make it the active one for all writes."""
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO sessions (name, preset_key, band_plan, gain, started_at, notes) "
@@ -171,7 +228,30 @@ class Store:
             )
             self._conn.commit()
             self.session_id = int(cursor.lastrowid)
+        if meta:
+            self.update_session(meta)
         return self.session_id
+
+    def resume_session(self, session_id: int) -> bool:
+        """Make an earlier session the active one, so new records join it.
+
+        The session being left is stamped closed. The one being resumed has its
+        end stamp cleared, since it is open again. Returns False when the id does
+        not exist, leaving the current session active.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM sessions WHERE id = ?", (int(session_id),)).fetchone()
+        if row is None:
+            return False
+        if self.session_id is not None and self.session_id != int(session_id):
+            self.end_session()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET ended_at = NULL WHERE id = ?", (int(session_id),))
+            self._conn.commit()
+        self.session_id = int(session_id)
+        return True
 
     def end_session(self) -> None:
         """Stamp the active session closed."""
@@ -183,7 +263,33 @@ class Store:
                 (time.time(), self.session_id),
             )
             self._conn.commit()
+            self._pending_events = 0
         self.session_id = None
+
+    def get_session(self, session_id: Optional[int] = None) -> Dict:
+        """One session row as a dict, the active one by default."""
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return {}
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (int(target),)).fetchone()
+        return dict(row) if row is not None else {}
+
+    def update_session(self, fields: Dict) -> None:
+        """Edit operator supplied session fields. Unknown keys are ignored."""
+        if self.session_id is None:
+            return
+        chosen = {k: v for k, v in fields.items() if k in SESSION_FIELDS}
+        if not chosen:
+            return
+        assignments = ", ".join("{0} = ?".format(k) for k in chosen)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET {0} WHERE id = ?".format(assignments),
+                list(chosen.values()) + [self.session_id],
+            )
+            self._conn.commit()
 
     def set_ppm_correction(self, ppm: float) -> None:
         """Record the frequency correction derived for this session.
@@ -202,6 +308,62 @@ class Store:
             )
             self._conn.commit()
 
+    def save_event(self, event: Dict) -> None:
+        """Record one finished detection.
+
+        This is what makes an unattended sweep leave a record. The averaged
+        center is stored where the detector supplied one, since a single visit's
+        centroid moves with the modulation.
+        """
+        if self.session_id is None:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events ("
+                "session_id, center_hz, occupied_bw_hz, peak_dbfs, floor_dbfs, snr_db, "
+                "first_seen, last_seen, duration_s, frame_count, classification, "
+                "band_name, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self.session_id,
+                    float(event.get("center_mean_hz") or event.get("center_hz", 0.0)),
+                    event.get("occupied_bw_hz"),
+                    event.get("peak_dbfs"),
+                    event.get("floor_dbfs"),
+                    event.get("snr_db"),
+                    event.get("first_seen"),
+                    event.get("last_seen"),
+                    event.get("duration_s"),
+                    event.get("frame_count"),
+                    event.get("classification"),
+                    event.get("band_name"),
+                    event.get("channel", ""),
+                ),
+            )
+            self._pending_events += 1
+            if self._pending_events >= EVENT_COMMIT_BATCH:
+                self._conn.commit()
+                self._pending_events = 0
+
+    def flush(self) -> None:
+        """Commit any detections still waiting on the batch threshold."""
+        if not self._pending_events:
+            return
+        with self._lock:
+            self._conn.commit()
+            self._pending_events = 0
+
+    def list_events(self, session_id: Optional[int] = None) -> List[Dict]:
+        """Every recorded detection for a session, oldest first."""
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE session_id = ? ORDER BY first_seen ASC",
+                (int(target),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def save_marker(self, label: str, event: Dict, notes: str = "") -> int:
         """Persist a marker from a detector event dict.
 
@@ -218,8 +380,8 @@ class Store:
                 "INSERT INTO markers ("
                 "session_id, label, center_hz, occupied_bw_hz, peak_dbfs, floor_dbfs, "
                 "snr_db, first_seen, last_seen, duration_s, frame_count, classification, "
-                "band_name, antenna_note, notes, created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "band_name, antenna_note, notes, created_at, channel"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     self.session_id,
                     label,
@@ -237,6 +399,7 @@ class Store:
                     event.get("antenna_note", ""),
                     notes,
                     time.time(),
+                    event.get("channel", ""),
                 ),
             )
             self._conn.commit()
@@ -270,31 +433,12 @@ class Store:
         return [dict(row) for row in rows]
 
     def list_sessions(self) -> List[Dict]:
-        """Every session with its marker count, newest first."""
+        """Every session with its marker and detection counts, newest first."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT s.*, COUNT(m.id) AS marker_count "
-                "FROM sessions s LEFT JOIN markers m ON m.session_id = s.id "
-                "GROUP BY s.id ORDER BY s.started_at DESC"
+                "SELECT s.*, "
+                "(SELECT COUNT(*) FROM markers m WHERE m.session_id = s.id) AS marker_count, "
+                "(SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) AS event_count "
+                "FROM sessions s ORDER BY s.started_at DESC"
             ).fetchall()
         return [dict(row) for row in rows]
-
-    def export_session_csv(self, path: str, session_id: Optional[int] = None) -> int:
-        """Write markers to CSV for inclusion in an engagement report."""
-        import csv
-
-        markers = self.list_markers(session_id)
-        if not markers:
-            return 0
-
-        columns = [
-            "center_hz", "occupied_bw_hz", "label", "classification", "band_name",
-            "peak_dbfs", "floor_dbfs", "snr_db", "duration_s", "frame_count",
-            "first_seen", "last_seen", "antenna_note", "notes",
-        ]
-        with open(path, "w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
-            writer.writeheader()
-            for marker in markers:
-                writer.writerow(marker)
-        return len(markers)

@@ -54,7 +54,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, Qt, Signal
 from PySide6.QtWidgets import QSplitter, QVBoxLayout, QWidget
 
 # Row major so that display arrays are indexed as (row, column), matching the
@@ -96,6 +96,12 @@ MIN_BAND_COLS = 24
 # an hour of sweeping leaves a permanent mark on it. Those are different jobs and
 # the operator picks which one the display is doing.
 DEFAULT_PEAK_DECAY_DB = 0.35
+
+# Fixed width of the left axis on both panels, in pixels.
+LEFT_AXIS_WIDTH = 58
+
+# Display columns one character of a band label needs when drawn across.
+BAND_LABEL_COLS_PER_CHAR = 11
 
 
 def _persistence_lut() -> np.ndarray:
@@ -402,6 +408,32 @@ class FrequencyAxis(pg.AxisItem):
         return labels
 
 
+class AgeAxis(pg.AxisItem):
+    """Waterfall time axis, labelling rows by how long ago they were swept."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.history_rows = DEFAULT_HISTORY_ROWS
+        self.seconds_per_row = 0.0
+
+    def tickStrings(self, values, scale, spacing):
+        # The newest row is drawn at the top, so age grows downward from it.
+        labels = []
+        for value in values:
+            age = (self.history_rows - value) * self.seconds_per_row
+            if self.seconds_per_row <= 0.0 or age < 0:
+                labels.append("")
+            elif age >= 120:
+                labels.append("{0:.0f}m".format(age / 60.0))
+            elif self.history_rows * self.seconds_per_row < 20.0:
+                # A fast plan fills the whole waterfall in a few seconds, and
+                # whole seconds would label several ticks identically.
+                labels.append("{0:.1f}s".format(age))
+            else:
+                labels.append("{0:.0f}s".format(age))
+        return labels
+
+
 class SpectrumDisplay(QWidget):
     """Linked spectrum trace and waterfall with hover readout and click to mark.
 
@@ -439,6 +471,14 @@ class SpectrumDisplay(QWidget):
         self._saved_markers: List[pg.InfiniteLine] = []
         self._band_separators: List[pg.InfiniteLine] = []
 
+        # Supplied by the main window. Maps a frequency to a published channel
+        # name for the readout, or to an empty string where there is none.
+        self.channel_lookup = None
+
+        # Smoothed interval between completed sweeps, which is the time one
+        # waterfall row represents.
+        self._last_sweep_at = None
+
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -460,7 +500,10 @@ class SpectrumDisplay(QWidget):
         self.trace_widget.setBackground("#0d0f12")
         self.trace_widget.setMinimumHeight(80)
         self.trace_plot = self.trace_widget.getPlotItem()
-        self.trace_plot.setLabel("left", "dBFS")
+        # Relative to receiver full scale, not calibrated power. Stated on the
+        # axis because a reader otherwise assumes dBm.
+        self.trace_plot.setLabel("left", "dBFS, relative")
+        self.trace_plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH)
         self.trace_plot.showGrid(x=True, y=True, alpha=0.18)
         self.trace_plot.setMouseEnabled(x=True, y=True)
         self.trace_plot.setYRange(DISPLAY_DB_FLOOR, DISPLAY_DB_CEIL, padding=0.0)
@@ -487,14 +530,18 @@ class SpectrumDisplay(QWidget):
         self.trace_curve = self.trace_plot.plot(pen=pg.mkPen("#4ec9b0", width=1))
 
         self.waterfall_axis = FrequencyAxis(orientation="bottom")
-        self.waterfall_widget = pg.PlotWidget(axisItems={"bottom": self.waterfall_axis})
+        self.age_axis = AgeAxis(orientation="left")
+        # Same width as the trace axis, so a column in the waterfall stays
+        # directly under the same column in the trace.
+        self.age_axis.setWidth(LEFT_AXIS_WIDTH)
+        self.waterfall_widget = pg.PlotWidget(
+            axisItems={"bottom": self.waterfall_axis, "left": self.age_axis})
         self.waterfall_widget.setBackground("#0d0f12")
         self.waterfall_widget.setMinimumHeight(80)
         self.waterfall_plot = self.waterfall_widget.getPlotItem()
-        self.waterfall_plot.setLabel("left", "history")
+        self.waterfall_plot.setLabel("left", "age")
         self.waterfall_plot.setMouseEnabled(x=True, y=False)
         self.waterfall_plot.setMenuEnabled(False)
-        self.waterfall_plot.hideAxis("left")
         self.splitter.addWidget(self.waterfall_widget)
 
         self.waterfall_image = pg.ImageItem()
@@ -568,6 +615,9 @@ class SpectrumDisplay(QWidget):
         cols = self.composite.total_cols
         self._waterfall = np.zeros((self.history_rows * 2, cols), dtype=np.uint8)
         self._write_row = 0
+        self._last_sweep_at = None
+        self.age_axis.history_rows = self.history_rows
+        self.age_axis.seconds_per_row = 0.0
         # The previous plan's levels describe different frequencies at a possibly
         # different gain, so the scale restarts rather than converging away from a
         # stale starting point.
@@ -592,6 +642,21 @@ class SpectrumDisplay(QWidget):
                 plot.addItem(line, ignoreBounds=True)
                 self._band_separators.append(line)
 
+        # Each band named at its left edge along the top of the trace. The axis
+        # is not continuous across a join, and a name at each join says so more
+        # plainly than a bare separator line does.
+        # A band too narrow on screen to hold its name across is labelled down
+        # its edge instead, so a plan of many small bands stays readable.
+        edges = [col for col, _name in self.composite.band_edges] + [cols]
+        for index, (col, name) in enumerate(self.composite.band_edges):
+            fits = (edges[index + 1] - col) >= len(name) * BAND_LABEL_COLS_PER_CHAR
+            text = pg.TextItem(name, anchor=(0.0, 0.0) if fits else (0.0, 1.0),
+                               angle=0 if fits else -90, color="#7d8696")
+            text.setZValue(55)
+            text.setPos(col + 2, DISPLAY_DB_CEIL)
+            self.trace_plot.addItem(text, ignoreBounds=True)
+            self._band_separators.append(text)
+
         self.clear_event_markers()
         self._hide_cursor_labels()
 
@@ -601,6 +666,13 @@ class SpectrumDisplay(QWidget):
             return
         completed = self.composite.ingest(frame, floor_dbfs)
         if completed:
+            if self._last_sweep_at is not None:
+                interval = frame.timestamp - self._last_sweep_at
+                if 0.0 < interval < 30.0:
+                    previous = self.age_axis.seconds_per_row
+                    self.age_axis.seconds_per_row = (
+                        interval if previous <= 0.0 else previous + 0.1 * (interval - previous))
+            self._last_sweep_at = frame.timestamp
             self._advance_waterfall()
 
     def _advance_waterfall(self) -> None:
@@ -642,6 +714,17 @@ class SpectrumDisplay(QWidget):
             self._track_levels()
         self.waterfall_image.setImage(view[::-1], autoLevels=False,
                                       levels=[self._level_lo, self._level_hi])
+        # The row interval settles over the first few sweeps, and the axis caches
+        # its labels, so it is told to redraw them.
+        self.age_axis.picture = None
+        self.age_axis.update()
+
+    def capture_png(self) -> bytes:
+        """The display as currently drawn, as PNG bytes, for the report."""
+        buffer = QBuffer()
+        buffer.open(QIODevice.WriteOnly)
+        self.grab().save(buffer, "PNG")
+        return bytes(buffer.data())
 
     def _redraw_persistence(self) -> None:
         """Paint the activity histogram beneath the trace.
@@ -833,6 +916,7 @@ class SpectrumDisplay(QWidget):
             "peak_dbfs": float(self.composite.peak_hold[index]),
             "floor_dbfs": float(self.composite.floor[index]),
             "band_name": segment.band_name if segment is not None else "",
+            "channel": self.channel_lookup(hz) if self.channel_lookup else "",
             "segment_id": segment.segment_id if segment is not None else -1,
             "rbw_hz": segment.rbw_hz if segment is not None else 0.0,
         }
@@ -877,7 +961,9 @@ class SpectrumDisplay(QWidget):
             frequency = "{0:.6f} MHz".format(hz / 1e6)
 
         text = "{0}\n{1:.1f} dBFS".format(frequency, info["level_dbfs"])
-        if info["band_name"]:
+        if info["channel"]:
+            text += "\n{0}".format(info["channel"])
+        elif info["band_name"]:
             text += "\n{0}".format(info["band_name"])
 
         for label, owner in zip(self._cursor_labels,

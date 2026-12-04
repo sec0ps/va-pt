@@ -43,7 +43,7 @@
 #   Cell Security LLC accept no liability for any use of this software.
 # =============================================================================
 
-"""PSD estimation, display bin reduction, and spectrum frame assembly."""
+"""PSD estimation and spectrum frame assembly."""
 
 import time
 from dataclasses import dataclass, field
@@ -62,20 +62,14 @@ POWER_EPSILON = 1e-20
 # detector so that both the display and the detector see the same masked data.
 DC_MASK_BINS = 3
 
-# Quantization range for display transport. Values are clamped into this window
-# before being scaled to a byte, so the browser receives a uint8 per bin plus a
-# scale and offset in the frame header rather than four bytes of float per bin.
-DISPLAY_DB_FLOOR = -130.0
-DISPLAY_DB_CEIL = 0.0
-
 
 @dataclass
 class SpectrumFrame:
     """One segment observation, carrying its own frequency metadata.
 
     Every frame is self describing. Frequency metadata travels with the data
-    rather than being inferred by the browser from a remembered configuration,
-    because the sweeper retunes constantly and a browser that assumes a stale
+    rather than being inferred by the display from a remembered configuration,
+    because the sweeper retunes constantly and a display that assumes a stale
     center frequency will map hover position to the wrong frequency. Correctness
     of the hover readout depends on this and nothing else.
     """
@@ -92,13 +86,8 @@ class SpectrumFrame:
     timestamp: float
 
     # Full resolution PSD in dBFS across the usable portion of the segment.
-    # Consumed by the burst detector. Not transported.
+    # Consumed by the burst detector and reduced to display width by the display.
     power_dbfs: np.ndarray = field(repr=False, default=None)
-
-    # Display reduced PSD quantized to uint8 with the scale carried alongside.
-    display_bins: np.ndarray = field(repr=False, default=None)
-    display_db_min: float = DISPLAY_DB_FLOOR
-    display_db_max: float = DISPLAY_DB_CEIL
 
     # Count of samples the capture layer reported as dropped or overrun during
     # this dwell. A nonzero value means the frame is time discontinuous and the
@@ -106,31 +95,8 @@ class SpectrumFrame:
     overruns: int = 0
 
     def bin_to_hz(self, bin_index: float) -> float:
-        """Map a fractional bin index to frequency. Mirrors the browser math."""
+        """Map a fractional bin index to frequency."""
         return self.f_start_hz + bin_index * self.f_step_hz
-
-    def hz_to_bin(self, hz: float) -> float:
-        """Map a frequency to fractional bin index within this frame."""
-        return (hz - self.f_start_hz) / self.f_step_hz
-
-    def transport_header(self) -> Dict:
-        """Metadata dict paired with the display byte payload on the wire."""
-        return {
-            "segment_id": self.segment_id,
-            "band_name": self.band_name,
-            "center_hz": self.center_hz,
-            "sample_rate_hz": self.sample_rate_hz,
-            "f_start_hz": self.f_start_hz,
-            "f_stop_hz": self.f_stop_hz,
-            "f_step_hz": self.f_step_hz,
-            "n_bins": self.n_bins,
-            "rbw_hz": self.rbw_hz,
-            "timestamp": self.timestamp,
-            "display_n": int(self.display_bins.size) if self.display_bins is not None else 0,
-            "db_min": self.display_db_min,
-            "db_max": self.display_db_max,
-            "overruns": self.overruns,
-        }
 
 
 class WindowCache:
@@ -177,9 +143,8 @@ class PSDEstimator:
     kilobyte arrays would put the garbage collector directly in the hot path.
     """
 
-    def __init__(self, fft_size: int, display_bins: int = 1024):
+    def __init__(self, fft_size: int):
         self.fft_size = int(fft_size)
-        self.display_bins = int(display_bins)
         self._windows = WindowCache()
         # Accumulator for averaged power across the periodograms of one dwell.
         self._accum = np.zeros(self.fft_size, dtype=np.float64)
@@ -191,7 +156,7 @@ class PSDEstimator:
         overruns: int = 0,
         timestamp: Optional[float] = None,
     ) -> SpectrumFrame:
-        """Estimate PSD for one segment dwell and assemble a transport frame.
+        """Estimate PSD for one segment dwell and assemble a spectrum frame.
 
         The IQ block is split into as many non overlapping FFT length chunks as
         it contains and the resulting periodograms are averaged in the linear
@@ -255,7 +220,7 @@ class PSDEstimator:
         f_start = full_start + lo_bin * f_step
         f_stop = full_start + hi_bin * f_step
 
-        frame = SpectrumFrame(
+        return SpectrumFrame(
             segment_id=segment.segment_id,
             band_name=segment.band_name,
             center_hz=segment.center_hz,
@@ -269,42 +234,6 @@ class PSDEstimator:
             power_dbfs=usable,
             overruns=overruns,
         )
-        frame.display_bins = self.reduce_for_display(usable, self.display_bins)
-        return frame
-
-    @staticmethod
-    def reduce_for_display(power_dbfs: np.ndarray, target_bins: int) -> np.ndarray:
-        """Reduce a PSD array to display width and quantize to bytes.
-
-        Maximum is taken over each group of source bins rather than a mean. A
-        mean would average a single occupied bin against its unoccupied
-        neighbours and attenuate a narrow carrier by the reduction ratio, which
-        at typical ratios hides narrowband signals entirely. Maximum preserves
-        peak level at the cost of slightly widening the apparent occupied
-        bandwidth on screen, which is the correct trade for a monitoring display.
-        """
-        source_n = int(power_dbfs.size)
-        if source_n == 0:
-            return np.zeros(0, dtype=np.uint8)
-
-        if source_n <= target_bins:
-            reduced = power_dbfs
-        else:
-            group = source_n // target_bins
-            trimmed_n = group * target_bins
-            # Reshape and take the maximum along the group axis. The tail bins
-            # that do not divide evenly are folded into the final group so no
-            # spectrum is silently dropped off the right hand edge.
-            head = power_dbfs[:trimmed_n].reshape(target_bins, group)
-            reduced = head.max(axis=1)
-            if trimmed_n < source_n:
-                tail_max = power_dbfs[trimmed_n:].max()
-                reduced[-1] = max(float(reduced[-1]), float(tail_max))
-
-        clipped = np.clip(reduced, DISPLAY_DB_FLOOR, DISPLAY_DB_CEIL)
-        span = DISPLAY_DB_CEIL - DISPLAY_DB_FLOOR
-        scaled = (clipped - DISPLAY_DB_FLOOR) * (255.0 / span)
-        return scaled.astype(np.uint8)
 
 
 def synthetic_iq(

@@ -334,6 +334,12 @@ def ensure_ready(user: Optional[str] = None, auto: bool = True,
     replay sources work without any of this, so a host where the operator
     declines the sudo prompt still runs, just without hardware.
     """
+    # Groups, udev, and sudo are Linux mechanisms. Elsewhere device access is the
+    # driver's business, and running these checks would only report failures that
+    # nothing here could fix.
+    if not sys.platform.startswith("linux"):
+        return Result(skipped=["device provisioning applies to Linux only"])
+
     state = readiness(user)
     if not state.failures:
         return state

@@ -1,0 +1,30 @@
+{
+  "presets": [
+    {
+      "key": "site_example",
+      "name": "Example Site Plan",
+      "region": "USER",
+      "description": "Copy this file to presets.json beside the session database and edit it.",
+      "verify_locally": false,
+      "bands": [
+        {
+          "name": "Site handhelds",
+          "start_mhz": 446.0,
+          "stop_mhz": 446.2,
+          "spacing_khz": 12.5,
+          "antenna": "UHF whip",
+          "modulation": "NBFM",
+          "channels": [
+            {"prefix": "PMR", "first_mhz": 446.00625, "spacing_khz": 12.5, "count": 16, "first_number": 1}
+          ]
+        },
+        {
+          "name": "Site repeater",
+          "start_mhz": 461.0,
+          "stop_mhz": 462.0,
+          "spacing_khz": 12.5
+        }
+      ]
+    }
+  ]
+}

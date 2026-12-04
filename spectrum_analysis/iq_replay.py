@@ -82,9 +82,18 @@ class IQRecorder:
     """
 
     def __init__(self, path: str, segments: List, gain: Optional[Dict] = None,
-                 max_bytes: int = DEFAULT_MAX_BYTES, notes: str = ""):
+                 max_bytes: int = DEFAULT_MAX_BYTES, notes: str = "",
+                 max_seconds: Optional[float] = None):
         self.path = path
         self.max_bytes = int(max_bytes)
+        # Optional duration ceiling, counted from the first block written. This
+        # is what bounds a clip taken around one marker.
+        self.max_seconds = max_seconds
+        self._first_timestamp: Optional[float] = None
+        # Only blocks from the segments named in the header are kept. Handing in
+        # one segment of a wider plan therefore records that segment alone, and
+        # the result replays as a plan of its own.
+        self._segment_ids = {s.segment_id for s in segments}
         self.bytes_written = 0
         self.blocks_written = 0
         self.stopped = False
@@ -126,6 +135,14 @@ class IQRecorder:
         """Append one capture block. Returns False once the ceiling is reached."""
         with self._lock:
             if self.stopped:
+                return False
+            if block.segment.segment_id not in self._segment_ids:
+                return True
+            if self._first_timestamp is None:
+                self._first_timestamp = float(block.timestamp)
+            if (self.max_seconds is not None
+                    and block.timestamp - self._first_timestamp > self.max_seconds):
+                self._close()
                 return False
 
             payload = block.iq.astype(np.complex64, copy=False).tobytes()

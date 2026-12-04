@@ -78,6 +78,11 @@ if "--provision" in sys.argv or "--provision-check" in sys.argv:
     sys.argv = [sys.argv[0]] + (["--check"] if _check else [])
     sys.exit(provision.main())
 
+# Fills the offline package directory and exits. Run once on a connected machine
+# so that a kit can be first started somewhere with no network.
+if _take_flag("--build-wheels"):
+    sys.exit(bootstrap.build_wheelhouse())
+
 bootstrap.ensure_environment(skip=_SKIP_BOOTSTRAP)
 
 # Safe from here. Everything below either was importable already or was installed
@@ -98,7 +103,7 @@ from sdr_capture import (
     HACKRF_AVAILABLE, enumerate_devices,
 )
 from store import Store
-from ui_main import MainWindow
+from ui_main import MainWindow, saved_startup
 
 LOG = logging.getLogger("rfspectrum")
 
@@ -117,11 +122,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Red Cell Security RF spectrum analyzer, single HackRF sweep and detect.",
         epilog="On first launch a virtual environment is created beside this "
-               "script, Python dependencies are installed into it, and the system "
-               "Nothing requires root. Radio access uses the libhackrf shared "
-               "library already on the host, so there is nothing to compile. "
-               "--no-bootstrap uses the current interpreter instead and is "
-               "handled before argument parsing.",
+               "script and Python dependencies are installed into it, from the "
+               "wheels directory beside the script when one exists and from the "
+               "network otherwise. Radio access uses the libhackrf shared library "
+               "already on the host, so there is nothing to compile. Region, "
+               "preset, and gain are remembered between launches and the flags "
+               "below override them for one run.",
     )
     source_group = parser.add_argument_group("capture source")
     source_group.add_argument("--synthetic", action="store_true",
@@ -141,19 +147,30 @@ def parse_args() -> argparse.Namespace:
     record_group.add_argument("--record-max-gb", type=float, default=2.0,
                               help="recording size ceiling in GB, default 2.0")
 
-    parser.add_argument("--preset", default=band_plan.DEFAULT_PRESET_KEY,
-                        help="starting band plan preset key")
+    parser.add_argument("--preset", default=None,
+                        help="starting band plan preset key, default is the last one used")
+    parser.add_argument("--presets", metavar="FILE", default=None,
+                        help="JSON file of additional presets, default presets.json "
+                             "beside the session database")
     parser.add_argument("--ppm", type=float, default=0.0,
                         help="oscillator correction in ppm, or calibrate from the UI")
     parser.add_argument("--reset-layout", action="store_true",
                         help="ignore the saved window layout and start from defaults")
     parser.add_argument("--session", default=None,
                         help="engagement session name, defaults to a timestamp")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue the most recent session instead of opening a new one")
+    for flag in ("country", "site", "operator", "antenna"):
+        parser.add_argument("--{0}".format(flag), default=None,
+                            help="{0} recorded with the session, default is the last "
+                                 "one entered".format(flag))
     parser.add_argument("--db", default="spectrum.db", help="path to the session database")
-    parser.add_argument("--lna", type=int, default=16, help="LNA gain in dB, 0 to 40")
-    parser.add_argument("--vga", type=int, default=20, help="VGA gain in dB, 0 to 62")
+    parser.add_argument("--lna", type=int, default=None,
+                        help="LNA gain in dB, 0 to 40, default is the last one applied")
+    parser.add_argument("--vga", type=int, default=None,
+                        help="VGA gain in dB, 0 to 62, default is the last one applied")
     parser.add_argument("--amp", action="store_true",
-                        help="enable the 14 dB front end amplifier, off by default")
+                        help="enable the 14 dB front end amplifier")
 
     info_group = parser.add_argument_group("information")
     info_group.add_argument("--list-devices", action="store_true",
@@ -179,6 +196,9 @@ def parse_args() -> argparse.Namespace:
     boot_group = parser.add_argument_group("environment bootstrap")
     boot_group.add_argument("--no-bootstrap", action="store_true",
                             help="use the current interpreter, skip the virtual environment")
+    boot_group.add_argument("--build-wheels", action="store_true",
+                            help="download every dependency into the wheels directory "
+                                 "for offline first launch, then exit")
     return parser.parse_args()
 
 
@@ -264,6 +284,17 @@ def main() -> int:
 
     _ensure_ready(auto=not args.no_provision)
 
+    # Operator presets are registered before anything reads the preset table, so
+    # they appear in --list-presets and can be named by --preset.
+    presets_path = args.presets or os.path.join(
+        os.path.dirname(os.path.abspath(args.db)), "presets.json")
+    if args.presets or os.path.isfile(presets_path):
+        try:
+            LOG.info("loaded %d presets from %s",
+                     band_plan.load_user_presets(presets_path), presets_path)
+        except (OSError, ValueError) as exc:
+            LOG.error("user presets not loaded: %s", exc)
+
     if args.list_presets:
         print_presets()
         return 0
@@ -287,7 +318,16 @@ def main() -> int:
                 device["index"], device["board"], device["serial"]))
         return 0 if devices else 1
 
-    gain = GainProfile(amp_db=14 if args.amp else 0, lna_db=args.lna, vga_db=args.vga).clamp()
+    # What this kit was last set to. Explicit flags win for the one run.
+    saved = saved_startup()
+    gain = GainProfile(
+        amp_db=14 if (args.amp or saved["amp"]) else 0,
+        lna_db=args.lna if args.lna is not None else saved["lna"],
+        vga_db=args.vga if args.vga is not None else saved["vga"],
+    ).clamp()
+    if args.preset is None:
+        args.preset = (saved["preset"] if saved["preset"] in band_plan.PRESETS
+                       else band_plan.DEFAULT_PRESET_KEY)
 
     try:
         source, plan_override, kind = build_source(args, gain)
@@ -315,17 +355,24 @@ def main() -> int:
     app = QApplication(sys.argv)
 
     store = Store(args.db)
-    session_name = args.session or time.strftime("session-%Y%m%d-%H%M%S")
-    store.start_session(
-        name=session_name,
-        preset_key=preset_key,
-        band_plan=[
-            {"segment_id": s.segment_id, "band": s.band_name,
-             "center_hz": s.center_hz, "sample_rate_hz": s.sample_rate_hz}
-            for s in segments
-        ],
-        gain=gain.to_dict(),
-    )
+    meta = {key: getattr(args, key) if getattr(args, key) is not None else saved["meta"][key]
+            for key in ("country", "site", "operator", "antenna")}
+    earlier = store.list_sessions() if args.resume else []
+    if earlier and store.resume_session(earlier[0]["id"]):
+        session_name = earlier[0]["name"]
+    else:
+        session_name = args.session or time.strftime("session-%Y%m%d-%H%M%S")
+        store.start_session(
+            name=session_name,
+            preset_key=preset_key,
+            band_plan=[
+                {"segment_id": s.segment_id, "band": s.band_name,
+                 "center_hz": s.center_hz, "sample_rate_hz": s.sample_rate_hz}
+                for s in segments
+            ],
+            gain=gain.to_dict(),
+            meta=meta,
+        )
     if args.ppm:
         store.set_ppm_correction(args.ppm)
     LOG.info("session %s opened in %s", session_name, args.db)
@@ -350,11 +397,8 @@ def main() -> int:
     engine.start()
 
     window = MainWindow(engine, detector, store, preset_key=preset_key,
-                        reset_layout=args.reset_layout)
-    if plan_override is not None:
-        # A replay is bound to the plan inside the recording, so the display is
-        # pointed at that plan rather than at whatever preset was named.
-        window.display.set_plan(segments)
+                        reset_layout=args.reset_layout, gain=gain,
+                        plan_override=plan_override)
     window.show()
 
     if kind == "synthetic":

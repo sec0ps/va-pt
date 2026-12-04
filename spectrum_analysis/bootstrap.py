@@ -84,6 +84,21 @@ OPTIONAL_REQUIREMENTS = {
 # as an obvious version problem.
 BUILD_TOOLING = ["pip", "setuptools", "wheel"]
 
+# How to obtain libhackrf, by platform, printed when it cannot be loaded.
+LIBHACKRF_HINTS = {
+    "linux": "sudo apt install hackrf, or the equivalent for this distribution",
+    "darwin": "brew install hackrf",
+    "win32": "the HackRF host tools release, with hackrf.dll on PATH",
+}
+
+# Directory of pre-downloaded packages beside the application. When it exists,
+# installation reads from it and never touches the network, which is what lets a
+# kit be first started somewhere with no connectivity. It is filled on a
+# connected machine of the same operating system and Python version by running
+# main.py --build-wheels.
+WHEELHOUSE_DIR_NAME = "wheels"
+WHEELHOUSE_ENV = "RCS_SPECTRUM_WHEELS"
+
 def project_root() -> Path:
     """Directory holding the application, and therefore the environment."""
     return Path(__file__).resolve().parent
@@ -127,6 +142,31 @@ def missing_requirements() -> list:
     return [req for name, req in REQUIREMENTS.items() if not module_present(name)]
 
 
+def wheelhouse() -> Path:
+    """The offline package directory, whether or not it exists."""
+    override = os.environ.get(WHEELHOUSE_ENV)
+    return Path(override) if override else project_root() / WHEELHOUSE_DIR_NAME
+
+
+def build_wheelhouse() -> int:
+    """Download every dependency into the offline package directory.
+
+    Run on a connected machine before a kit ships. The packages are specific to
+    the operating system and Python version they were downloaded on.
+    """
+    target = wheelhouse()
+    target.mkdir(parents=True, exist_ok=True)
+    wanted = BUILD_TOOLING + list(REQUIREMENTS.values()) + list(OPTIONAL_REQUIREMENTS.values())
+    print("[bootstrap] downloading packages into {0}".format(target))
+    result = subprocess.run(
+        [sys.executable, "-m", "pip", "download", "--dest", str(target)] + wanted,
+        check=False)
+    if result.returncode == 0:
+        print("[bootstrap] done. Ship this directory with the application and the "
+              "first launch needs no network.")
+    return result.returncode
+
+
 def install_requirements(python: Path, requirements: list, fatal: bool = True) -> bool:
     """Install the given requirements into the environment.
 
@@ -139,7 +179,12 @@ def install_requirements(python: Path, requirements: list, fatal: bool = True) -
     if not requirements:
         return True
     print("[bootstrap] installing: {0}".format(", ".join(requirements)))
-    command = [str(python), "-m", "pip", "install", "--upgrade"] + requirements
+    command = [str(python), "-m", "pip", "install", "--upgrade"]
+    offline = wheelhouse()
+    if offline.is_dir() and any(offline.iterdir()):
+        print("[bootstrap] using offline packages in {0}".format(offline))
+        command += ["--no-index", "--find-links", str(offline)]
+    command += requirements
     try:
         result = subprocess.run(command, check=False,
                                 capture_output=not fatal, text=not fatal)

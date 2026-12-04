@@ -46,6 +46,7 @@
 
 """Regional band plan, segment planning, and sweep revisit metrics."""
 
+import json
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -97,6 +98,22 @@ DEFAULT_DETECT_DWELL_FRAMES = 3
 
 
 @dataclass(frozen=True)
+class ChannelBlock:
+    """A run of evenly spaced, consecutively numbered channels inside a band.
+
+    Most services are not one uniform raster. FRS interleaves three groups, and
+    Australian UHF CB added forty channels between the original forty. A band
+    therefore carries several blocks, each uniform on its own.
+    """
+
+    prefix: str
+    first_hz: int
+    spacing_hz: int
+    count: int
+    first_number: int = 1
+
+
+@dataclass(frozen=True)
 class Band:
     """A contiguous frequency range with the context needed to sweep it well."""
 
@@ -106,6 +123,12 @@ class Band:
     channel_spacing_hz: Optional[int] = None
     antenna_note: str = ""
     note: str = ""
+    # Named channels, where the service has a published numbering. Empty where it
+    # does not, or where the numbering could not be stated with confidence.
+    channels: Tuple[ChannelBlock, ...] = ()
+    # Demodulation the listener needs for this band, AM, NBFM, or WFM. Empty
+    # means derive it from the channel spacing.
+    modulation: str = ""
 
     @property
     def width_hz(self) -> int:
@@ -175,16 +198,26 @@ class SweepMetrics:
 # the wider sample rate is preferred for fewer segments.
 # -----------------------------------------------------------------------------
 
+# FRS and GMRS numbering. Shared by the Region 2 handheld bands that adopt the
+# same channel plan.
+FRS_GMRS_CHANNELS = (ChannelBlock("FRS", 462_562_500, 25_000, 7, 1),
+              ChannelBlock("FRS", 467_562_500, 25_000, 7, 8),
+              ChannelBlock("FRS", 462_550_000, 25_000, 8, 15),
+              ChannelBlock("GMRS rpt in", 467_550_000, 25_000, 8, 15))
+
 # United States, ITU Region 2.
 US_MURS = Band(
     "MURS", 151_800_000, 154_650_000, 12_500,
     "VHF whip, roughly 48 cm quarter wave",
     "Five license free VHF channels. Common on unlicensed handhelds.",
+    channels=(ChannelBlock("MURS", 151_820_000, 60_000, 3, 1),
+              ChannelBlock("MURS", 154_570_000, 30_000, 2, 4)),
 )
 US_FRS_GMRS = Band(
     "FRS / GMRS", 462_500_000, 467_750_000, 12_500,
     "UHF whip, roughly 16 cm quarter wave",
     "Consumer and licensed handheld traffic. Includes both the 462 and 467 groups.",
+    channels=FRS_GMRS_CHANNELS,
 )
 US_LMR_VHF = Band(
     "LMR VHF", 150_000_000, 174_000_000, 12_500,
@@ -248,6 +281,7 @@ US_CB = Band(
     "CB 27 MHz", 26_950_000, 27_450_000, 10_000,
     "HF whip or long wire, expect poor sensitivity without preselection",
     "Below the practical HackRF sensitivity floor without a preamp.",
+    modulation="AM",
 )
 
 # Europe, ITU Region 1.
@@ -255,11 +289,13 @@ EU_PMR446 = Band(
     "PMR446", 446_000_000, 446_200_000, 6_250,
     "UHF whip, roughly 16 cm quarter wave",
     "License free handheld voice, analog FM and dPMR and DMR Tier 1.",
+    channels=(ChannelBlock("PMR", 446_006_250, 12_500, 16, 1),),
 )
 EU_LPD433 = Band(
     "LPD433", 433_050_000, 434_790_000, 25_000,
     "433 MHz whip",
     "Short range devices, remotes, telemetry, license free handhelds.",
+    channels=(ChannelBlock("LPD", 433_075_000, 25_000, 69, 1),),
 )
 EU_SRD_868 = Band(
     "SRD 868", 863_000_000, 870_000_000, 200_000,
@@ -302,6 +338,7 @@ SA_HANDHELD_UHF = Band(
     "Handheld UHF 462 to 468", 462_000_000, 468_000_000, 12_500,
     "UHF whip",
     "Region 2 style consumer handheld allocation. Verify per country.",
+    channels=FRS_GMRS_CHANNELS,
 )
 SA_LMR_VHF = Band(
     "LMR VHF 148 to 174", 148_000_000, 174_000_000, 12_500,
@@ -313,10 +350,145 @@ SA_LMR_UHF = Band(
     "UHF whip",
     "Land mobile. Allocation split differs by administration.",
 )
+# Runs to 27.86 rather than stopping at 27.405, because Brazil authorises eighty
+# channels where most administrations authorise forty.
 SA_PX_27 = Band(
-    "Citizen band 27 MHz", 26_950_000, 27_450_000, 10_000,
+    "Citizen band 27 MHz", 26_960_000, 27_860_000, 10_000,
     "HF whip or long wire, expect poor sensitivity without preselection",
     "Widely used across the region. Brazil designates this the PX service.",
+    modulation="AM",
+)
+TRUNK_800_MOBILE = Band(
+    "Trunked 800 mobile", 806_000_000, 824_000_000, 25_000,
+    "700 to 800 MHz whip",
+    "Mobile transmit side of 800 MHz trunked systems.",
+)
+TRUNK_800_BASE = Band(
+    "Trunked 800 base", 851_000_000, 869_000_000, 25_000,
+    "700 to 800 MHz whip",
+    "Base transmit side of 800 MHz trunked systems, the side normally heard.",
+)
+
+# Australia, ITU Region 3. Figures follow the ACMA band plan as understood when
+# this was written and should be confirmed against the current class licences.
+AU_UHF_CB = Band(
+    "UHF CB 477", 476_400_000, 477_450_000, 12_500,
+    "UHF whip, roughly 16 cm quarter wave",
+    "Eighty channel citizen band. The default handheld service in Australia.",
+    channels=(ChannelBlock("UHF CB", 476_425_000, 25_000, 40, 1),
+              ChannelBlock("UHF CB", 476_437_500, 25_000, 40, 41)),
+)
+AU_CB_27 = Band(
+    "CB 27 MHz", 26_960_000, 27_410_000, 10_000,
+    "HF whip or long wire, expect poor sensitivity without preselection",
+    "Forty channel HF citizen band.",
+    modulation="AM",
+)
+AU_LMR_VHF = Band(
+    "LMR VHF 148 to 174", 148_000_000, 174_000_000, 12_500,
+    "VHF whip",
+    "Land mobile and marine VHF.",
+)
+AU_LMR_UHF_LOW = Band(
+    "LMR UHF 403 to 420", 403_000_000, 420_000_000, 12_500,
+    "UHF whip",
+    "Government and commercial land mobile, including state radio networks.",
+)
+AU_LMR_UHF_HIGH = Band(
+    "LMR UHF 450 to 520", 450_000_000, 520_000_000, 12_500,
+    "UHF whip",
+    "Commercial land mobile. Contains the UHF CB allocation.",
+)
+AU_HAM_2M = Band(
+    "Amateur 2 m", 144_000_000, 148_000_000, 12_500,
+    "VHF whip",
+    "Amateur 2 m allocation.",
+)
+AU_HAM_70CM = Band(
+    "Amateur 70 cm", 430_000_000, 450_000_000, 12_500,
+    "UHF whip",
+    "Amateur 70 cm allocation.",
+)
+AU_LIPD_433 = Band(
+    "LIPD 433", 433_050_000, 434_790_000, 25_000,
+    "433 MHz whip",
+    "Low interference potential devices, remotes and telemetry.",
+)
+AU_ISM_915 = Band(
+    "ISM 915 to 928", 915_000_000, 928_000_000, 200_000,
+    "900 MHz whip",
+    "Narrower than the Region 2 band, which starts at 902.",
+)
+
+# Asia. There is no regional plan. Each band below is one national consumer or
+# short range allocation, and every preset built from them is flagged for local
+# verification. Channel numbering is given only where it could be stated with
+# confidence.
+CN_PUBLIC_409 = Band(
+    "China public 409", 409_700_000, 410_000_000, 12_500,
+    "UHF whip",
+    "Licence free public walkie talkie service. Also used in Hong Kong.",
+    channels=(ChannelBlock("CN public", 409_750_000, 12_500, 20, 1),),
+)
+JP_DCR_351 = Band(
+    "Japan digital 351", 351_000_000, 351_400_000, 6_250,
+    "UHF whip",
+    "Registered digital simple radio. Digital voice, not demodulated by the listener.",
+)
+JP_SLP_422 = Band(
+    "Japan low power 422", 421_500_000, 422_350_000, 12_500,
+    "UHF whip",
+    "Specified low power radio, simplex and the lower duplex half.",
+)
+JP_SLP_440 = Band(
+    "Japan low power 440", 440_000_000, 440_400_000, 12_500,
+    "UHF whip",
+    "Specified low power radio, upper duplex half.",
+)
+KR_FRS_448 = Band(
+    "Korea FRS 448", 448_700_000, 449_300_000, 12_500,
+    "UHF whip",
+    "Licence free family radio allocation.",
+)
+MY_PRS_477 = Band(
+    "Malaysia PRS 477", 477_000_000, 478_000_000, 12_500,
+    "UHF whip",
+    "Personal radio service.",
+)
+TH_CB_245 = Band(
+    "Thailand CB 245", 245_000_000, 247_000_000, 12_500,
+    "VHF high whip, roughly 30 cm quarter wave",
+    "Citizen band unique to Thailand, the red handhelds.",
+    channels=(ChannelBlock("CB245", 245_000_000, 12_500, 160, 1),),
+)
+TW_FRS_467 = Band(
+    "Taiwan FRS 467", 467_500_000, 467_700_000, 12_500,
+    "UHF whip",
+    "Licence free family radio allocation.",
+    channels=(ChannelBlock("TW FRS", 467_512_500, 12_500, 14, 1),),
+)
+PH_SRRS_325 = Band(
+    "Philippines SRRS 325", 325_000_000, 325_500_000, 12_500,
+    "UHF whip",
+    "Short range radio service.",
+)
+AS_HAM_2M = Band(
+    "Amateur 2 m", 144_000_000, 148_000_000, 12_500,
+    "VHF whip",
+    "Region 3 amateur allocation. Japan stops at 146.",
+)
+AS_HAM_70CM = Band(
+    "Amateur 70 cm", 430_000_000, 440_000_000, 12_500,
+    "UHF whip",
+    "Amateur 70 cm as allocated across most of the region.",
+)
+# Japanese FM broadcasting sits below the band used everywhere else, so the
+# ordinary validation preset finds nothing there.
+FM_BROADCAST_JP = Band(
+    "FM broadcast Japan", 76_000_000, 99_000_000, 100_000,
+    "VHF whip",
+    "Japanese FM band including the wide FM extension.",
+    modulation="WFM",
 )
 SA_HAM_2M = Band(
     "Amateur 2 m", 144_000_000, 148_000_000, 12_500,
@@ -371,11 +543,13 @@ FM_BROADCAST = Band(
     "FM broadcast", 88_000_000, 108_000_000, 200_000,
     "VHF whip",
     "Strong reliable carriers. Preferred known good source for validation.",
+    modulation="WFM",
 )
 AIRBAND = Band(
     "Airband AM", 108_000_000, 137_000_000, 25_000,
     "VHF whip",
     "AM voice, bursty by nature, useful as a natural burst test source.",
+    modulation="AM",
 )
 ADSB = Band(
     "ADS-B 1090", 1_089_000_000, 1_091_000_000, 1_000_000,
@@ -465,9 +639,30 @@ _register(Preset(
 ))
 
 _register(Preset(
+    "us_cb", "US CB 27 MHz", "US",
+    "Forty channel citizen band. Needs an HF antenna, a UHF whip hears nothing here.",
+    (US_CB,),
+))
+
+# Citizen band is its own preset rather than part of the handheld one. It sits
+# seventeen times lower in frequency than the UHF handheld band and no single
+# antenna serves both.
+_register(Preset(
     "sa_handheld", "South America Handheld", "SA",
-    "Region 2 style handheld UHF plus citizen band. Verify per country.",
-    (SA_HANDHELD_UHF, SA_PX_27),
+    "Region 2 style handheld UHF on the FRS and GMRS channel plan. Verify per country.",
+    (SA_HANDHELD_UHF,),
+    verify_locally=True,
+))
+_register(Preset(
+    "sa_cb", "South America CB 27 MHz", "SA",
+    "Citizen band including the Brazilian eighty channel plan. Needs an HF antenna.",
+    (SA_PX_27,),
+    verify_locally=True,
+))
+_register(Preset(
+    "sa_trunked", "South America Trunked 800", "SA",
+    "800 MHz trunked systems, mobile and base sides.",
+    (TRUNK_800_MOBILE, TRUNK_800_BASE),
     verify_locally=True,
 ))
 _register(Preset(
@@ -486,6 +681,107 @@ _register(Preset(
     "Split 900 MHz ISM allocation, reflecting the Brazilian cellular carve out.",
     (SA_ISM_915_LOWER, SA_ISM_915_UPPER),
     verify_locally=True,
+))
+
+_register(Preset(
+    "au_handheld", "Australia Handheld", "AU",
+    "UHF CB, all eighty channels. One segment, fastest revisit available.",
+    (AU_UHF_CB,),
+))
+_register(Preset(
+    "au_land_mobile", "Australia Land Mobile", "AU",
+    "VHF and UHF land mobile including the government networks near 400 MHz.",
+    (AU_LMR_VHF, AU_LMR_UHF_LOW, AU_LMR_UHF_HIGH),
+    verify_locally=True,
+))
+_register(Preset(
+    "au_amateur", "Australia Amateur", "AU",
+    "Amateur 2 m and 70 cm allocations.",
+    (AU_HAM_2M, AU_HAM_70CM),
+))
+_register(Preset(
+    "au_ism", "Australia ISM and LIPD", "AU",
+    "433 MHz devices and the 915 to 928 band.",
+    (AU_LIPD_433, AU_ISM_915),
+))
+_register(Preset(
+    "au_cb27", "Australia CB 27 MHz", "AU",
+    "HF citizen band. Needs an HF antenna.",
+    (AU_CB_27,),
+))
+
+_register(Preset(
+    "as_handheld", "Asia Handheld, All Countries", "AS",
+    "Every national consumer handheld allocation listed below in one sweep. "
+    "Use on arrival, then narrow to the country preset.",
+    (TH_CB_245, PH_SRRS_325, JP_DCR_351, CN_PUBLIC_409, JP_SLP_422, JP_SLP_440,
+     EU_PMR446, KR_FRS_448, TW_FRS_467, MY_PRS_477),
+    verify_locally=True,
+))
+_register(Preset(
+    "cn_handheld", "China and Hong Kong Handheld", "AS",
+    "409 MHz public walkie talkie service.",
+    (CN_PUBLIC_409,),
+    verify_locally=True,
+))
+_register(Preset(
+    "jp_handheld", "Japan Handheld", "AS",
+    "351 MHz digital simple radio and 422 and 440 MHz specified low power.",
+    (JP_DCR_351, JP_SLP_422, JP_SLP_440),
+    verify_locally=True,
+))
+_register(Preset(
+    "kr_handheld", "South Korea Handheld", "AS",
+    "448 MHz family radio allocation.",
+    (KR_FRS_448,),
+    verify_locally=True,
+))
+_register(Preset(
+    "my_handheld", "Malaysia Handheld", "AS",
+    "477 MHz personal radio service plus PMR446.",
+    (EU_PMR446, MY_PRS_477),
+    verify_locally=True,
+))
+_register(Preset(
+    "th_handheld", "Thailand Handheld", "AS",
+    "245 MHz citizen band.",
+    (TH_CB_245,),
+    verify_locally=True,
+))
+_register(Preset(
+    "tw_handheld", "Taiwan Handheld", "AS",
+    "467 MHz family radio allocation.",
+    (TW_FRS_467,),
+    verify_locally=True,
+))
+_register(Preset(
+    "ph_handheld", "Philippines Handheld", "AS",
+    "325 MHz short range radio service.",
+    (PH_SRRS_325,),
+    verify_locally=True,
+))
+_register(Preset(
+    "pmr446_asia", "India and Singapore Handheld", "AS",
+    "PMR446, adopted licence free in India, Singapore, and others.",
+    (EU_PMR446,),
+    verify_locally=True,
+))
+_register(Preset(
+    "as_trunked", "Asia Trunked", "AS",
+    "TETRA at 380 to 430 and 800 MHz trunking, both widely deployed in the region.",
+    (EU_TETRA_EMERGENCY, EU_TETRA_COMMERCIAL, TRUNK_800_MOBILE, TRUNK_800_BASE),
+    verify_locally=True,
+))
+_register(Preset(
+    "as_amateur", "Asia Amateur", "AS",
+    "Amateur 2 m and 70 cm. Japan uses 144 to 146 only.",
+    (AS_HAM_2M, AS_HAM_70CM),
+    verify_locally=True,
+))
+_register(Preset(
+    "validation_fm_jp", "Validation, FM Broadcast Japan", "AS",
+    "Japanese FM band, 76 to 99 MHz. Use this for calibration in Japan.",
+    (FM_BROADCAST_JP,),
 ))
 
 _register(Preset(
@@ -542,14 +838,131 @@ _register(Preset(
 ))
 
 
+# Region codes in display order, with the name shown to the operator. This is the
+# single list both the planner and the interface read, so adding a region here is
+# the whole of the change. USER holds presets loaded from the operator's own file.
+REGIONS: Dict[str, str] = {
+    "US": "United States",
+    "EU": "Europe",
+    "AU": "Australia",
+    "AS": "Asia",
+    "SA": "South America",
+    "GLOBAL": "Global",
+    "USER": "User defined",
+}
+
+
+def list_regions() -> List[Tuple[str, str]]:
+    """Regions that currently hold at least one preset, as (code, name)."""
+    present = {p.region for p in PRESETS.values()}
+    ordered = [(code, name) for code, name in REGIONS.items() if code in present]
+    ordered += sorted((code, code) for code in present if code not in REGIONS)
+    return ordered
+
+
 def list_presets(region: Optional[str] = None) -> List[Preset]:
     """Return presets, optionally filtered to one region, ordered for the UI."""
     items = list(PRESETS.values())
     if region is not None:
         wanted = region.upper()
         items = [p for p in items if p.region == wanted]
-    order = {"US": 0, "EU": 1, "SA": 2, "GLOBAL": 3}
-    return sorted(items, key=lambda p: (order.get(p.region, 9), p.name))
+    order = {code: index for index, code in enumerate(REGIONS)}
+    return sorted(items, key=lambda p: (order.get(p.region, len(order)), p.name))
+
+
+def channel_name(hz: float, bands) -> str:
+    """Name the published channel nearest a frequency, or return an empty string.
+
+    The nearest channel across every block is taken rather than the first that
+    matches, because interleaved blocks sit closer together than the tolerance
+    of either one. A frequency further than four tenths of the spacing from any
+    channel is left unnamed, since at half the spacing the choice between two
+    neighbours is a coin toss.
+    """
+    best = ""
+    best_distance = None
+    for band in bands:
+        if not band.start_hz <= hz <= band.stop_hz:
+            continue
+        for block in band.channels:
+            index = int(round((hz - block.first_hz) / float(block.spacing_hz)))
+            if not 0 <= index < block.count:
+                continue
+            distance = abs(hz - (block.first_hz + index * block.spacing_hz))
+            if distance > block.spacing_hz * 0.4:
+                continue
+            if best_distance is None or distance < best_distance:
+                best_distance = distance
+                best = "{0} {1}".format(block.prefix, block.first_number + index)
+    return best
+
+
+def expected_modulation(band: Band) -> str:
+    """Demodulation a listener needs on a band, in the names the PortaPack reports."""
+    if band.modulation:
+        return band.modulation
+    if band.channel_spacing_hz is not None and band.channel_spacing_hz <= 25_000:
+        return "NBFM"
+    return ""
+
+
+def load_user_presets(path: str) -> int:
+    """Register presets from an operator maintained JSON file.
+
+    This is what lets a team in country add a local allocation without a code
+    change. Frequencies are given in megahertz and spacings in kilohertz, the
+    units a regulator table is written in. A user preset may reuse the key of a
+    built in one, in which case it replaces it. Returns the number registered and
+    raises ValueError naming the offending entry when the file is malformed.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        document = json.load(handle)
+
+    count = 0
+    for entry in document.get("presets", []):
+        key = str(entry.get("key", "")).strip()
+        try:
+            if not key:
+                raise ValueError("missing key")
+            bands = []
+            for item in entry["bands"]:
+                spacing = item.get("spacing_khz")
+                band = Band(
+                    name=str(item["name"]),
+                    start_hz=int(round(float(item["start_mhz"]) * 1e6)),
+                    stop_hz=int(round(float(item["stop_mhz"]) * 1e6)),
+                    channel_spacing_hz=int(round(float(spacing) * 1e3)) if spacing else None,
+                    antenna_note=str(item.get("antenna", "")),
+                    note=str(item.get("note", "")),
+                    channels=tuple(
+                        ChannelBlock(
+                            prefix=str(block["prefix"]),
+                            first_hz=int(round(float(block["first_mhz"]) * 1e6)),
+                            spacing_hz=int(round(float(block["spacing_khz"]) * 1e3)),
+                            count=int(block["count"]),
+                            first_number=int(block.get("first_number", 1)),
+                        )
+                        for block in item.get("channels", [])
+                    ),
+                    modulation=str(item.get("modulation", "")).upper(),
+                )
+                validate_range(band.start_hz, band.stop_hz)
+                bands.append(band)
+            if not bands:
+                raise ValueError("no bands")
+            _register(Preset(
+                key=key,
+                name=str(entry.get("name", key)),
+                region=str(entry.get("region", "USER")).upper(),
+                description=str(entry.get("description", "")),
+                bands=tuple(bands),
+                verify_locally=bool(entry.get("verify_locally", False)),
+            ))
+            count += 1
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("user preset '{0}' in {1} is invalid: {2}".format(
+                key or "?", path, exc))
+    return count
 
 
 def get_preset(key: str) -> Preset:
@@ -591,24 +1004,13 @@ def choose_sample_rate(band: Band, fft_size: int = DEFAULT_FFT_SIZE) -> int:
     is what separates adjacent narrowband channels. Segment count wins first
     because a missed burst cannot be recovered by better resolution, then among
     rates that tie on segment count the lowest is taken for the best resolution.
+    Where the winning rate is too coarse for the channel spacing, sweep_metrics
+    says so rather than this function trading revisit time away silently.
     """
-    best_rate = HACKRF_SAMPLE_RATES_HZ[-1]
-    best_segments = None
-    for rate in HACKRF_SAMPLE_RATES_HZ:
-        usable = rate * USABLE_FRACTION
-        segments = max(1, int(-(-band.width_hz // int(usable))))
-        # Reject any rate whose resolution bandwidth cannot separate the channel
-        # spacing declared for this band. A resolution bandwidth wider than a
-        # quarter of the spacing merges neighbouring channels into one return.
-        if band.channel_spacing_hz is not None:
-            rbw = rate / float(fft_size)
-            if rbw > band.channel_spacing_hz / 4.0 and segments >= (best_segments or segments):
-                if best_segments is not None:
-                    continue
-        if best_segments is None or segments < best_segments:
-            best_segments = segments
-            best_rate = rate
-    return best_rate
+    def segments_needed(rate: int) -> int:
+        return max(1, -(-band.width_hz // int(rate * USABLE_FRACTION)))
+
+    return min(HACKRF_SAMPLE_RATES_HZ, key=lambda rate: (segments_needed(rate), rate))
 
 
 def plan_segments(

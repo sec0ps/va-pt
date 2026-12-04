@@ -81,8 +81,13 @@ class Raster:
 RASTERS: Dict[str, Raster] = {
     # ITU Region 2 FM broadcast. Odd tenths of a megahertz, 200 kHz spacing.
     "fm_us": Raster("fm_us", "FM broadcast, Americas", 88_000_000, 108_000_000, 200_000, 100_000),
-    # ITU Region 1 FM broadcast. 100 kHz spacing across a wider band edge.
-    "fm_eu": Raster("fm_eu", "FM broadcast, Europe", 87_500_000, 108_000_000, 100_000, 0),
+    # 100 kHz grid, 87.5 to 108. Region 1, Australia, and Asia outside Japan. It
+    # is also a superset of the Americas grid, so it serves as the fallback when
+    # the region is unknown, at the cost of half the assignment tolerance.
+    "fm_eu": Raster("fm_eu", "FM broadcast, Europe, Asia, Australia",
+                    87_500_000, 108_000_000, 100_000, 0),
+    # Japan broadcasts below the band used everywhere else.
+    "fm_jp": Raster("fm_jp", "FM broadcast, Japan", 76_000_000, 99_000_000, 100_000, 0),
     # Airband AM, 25 kHz spacing. Coarser and more intermittent than FM, usable
     # where FM is unavailable but a weaker reference.
     "airband": Raster("airband", "Airband AM", 108_000_000, 137_000_000, 25_000, 0),
@@ -249,6 +254,13 @@ def apply_ppm(frequency_hz: float, ppm: float) -> float:
     return frequency_hz * (1.0 - ppm * 1e-6)
 
 
-def recommended_raster(region: str) -> str:
-    """Pick the broadcast grid matching an operating region."""
-    return "fm_eu" if str(region).upper() == "EU" else "fm_us"
+def recommended_raster(region: str, preset_key: str = "") -> str:
+    """Pick the broadcast grid matching an operating region and preset.
+
+    Only the Americas use the 200 kHz odd tenth grid. Japan is selected by
+    preset rather than region because it shares a region code with countries
+    that use the ordinary band.
+    """
+    if str(preset_key).startswith("jp_") or str(preset_key).endswith("_jp"):
+        return "fm_jp"
+    return "fm_us" if str(region).upper() in ("US", "SA") else "fm_eu"

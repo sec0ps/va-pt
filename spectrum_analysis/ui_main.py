@@ -53,16 +53,17 @@
 """Main window, processing worker thread, and operator controls."""
 
 import logging
+import os
 import queue
 import time
 from typing import Dict, List, Optional
 
 import numpy as np
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
     QSizePolicy, QSpinBox, QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
@@ -71,9 +72,11 @@ from PySide6.QtWidgets import (
 import band_plan
 import calibrate
 import portapack_link
+import report
 from burst_detect import BurstDetector
 from dsp_psd import PSDEstimator
-from sdr_capture import GainProfile
+from iq_replay import IQRecorder
+from sdr_capture import GainProfile, SyntheticSource
 from store import Store
 from ui_spectrum import DEFAULT_PEAK_DECAY_DB, PERSISTENCE_DECAY, SpectrumDisplay
 
@@ -85,10 +88,22 @@ REDRAW_INTERVAL_MS = 50
 # Interval for the health and statistics line.
 STATS_INTERVAL_MS = 500
 
-# Maximum rows retained in the live event table. Old rows are discarded from the
-# bottom, since an unbounded table is the easiest way to turn a long engagement
-# into an out of memory failure.
-MAX_EVENT_ROWS = 300
+# Maximum frequencies retained in the activity table. The quietest and oldest are
+# shed first, since an unbounded table is the easiest way to turn a long
+# engagement into an out of memory failure. Every detection is still in the
+# session database regardless of what the table has shed.
+MAX_ACTIVITY_ROWS = 500
+
+# Length and size ceiling of the IQ clip recorded around a marker. One segment
+# at a fast revisit runs to roughly 13 MB a second, so the size ceiling is what
+# bounds the file on a narrow plan and the duration on a wide one.
+CLIP_SECONDS = 10.0
+CLIP_MAX_BYTES = 256 * 1024 * 1024
+
+# How long a health warning stays up after the condition that raised it was last
+# seen. Overload and sample loss arrive in bursts, and a warning that clears
+# between two status updates is one the operator never reads.
+HEALTH_HOLD_S = 4.0
 
 # Identity under which window layout is stored. Layout is a per operator, per
 # machine preference rather than engagement data, so it lives in the platform's
@@ -124,7 +139,7 @@ QTableWidget {
 }
 QHeaderView::section {
     background: #14171d; color: #6b7382; font-size: 10px;
-    text-transform: uppercase; letter-spacing: 1px;
+    text-transform: uppercase;
     border: none; border-bottom: 1px solid #21242b; padding: 5px 4px;
 }
 QPushButton {
@@ -174,11 +189,60 @@ QStatusBar::item { border: none; }
 QLabel#readout { color: #4ec9b0; }
 QLabel#value { color: #8f9aab; }
 QLabel#alert { color: #c8964a; }
+QLabel#health_ok { color: #4ec9b0; font-weight: 600; }
+QLabel#health_warn { color: #e0a84a; font-weight: 600; }
+QLabel#health_bad { color: #e05c5c; font-weight: 600; }
+QPushButton:checked { background: #1d3d52; border-color: #3d7d99; color: #e6ebf2; }
 QToolTip {
     background: #14171d; color: #c3c9d4;
     border: 1px solid #37404d; padding: 5px;
 }
 """
+
+
+def saved_startup() -> Dict:
+    """Operating state remembered from the last run, for the launcher.
+
+    Region, preset, and gain belong to where the kit is deployed rather than to
+    one engagement, so a kit started in Sydney comes back up on the Australian
+    plan it was left on instead of the built in default.
+    """
+    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+
+    def number(key: str, default: int) -> int:
+        try:
+            return int(settings.value(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "preset": settings.value("plan/preset") or None,
+        "amp": settings.value("gain/amp") in (True, "true", "True", 1, "1"),
+        "lna": number("gain/lna", 16),
+        "vga": number("gain/vga", 20),
+        "meta": {key: settings.value("meta/{0}".format(key)) or ""
+                 for key in ("country", "site", "operator", "antenna")},
+    }
+
+
+def local_clock(timestamp: Optional[float]) -> str:
+    """Epoch seconds as local wall clock time, for tables read on site."""
+    if not timestamp:
+        return ""
+    return time.strftime("%H:%M:%S", time.localtime(float(timestamp)))
+
+
+class SortItem(QTableWidgetItem):
+    """Table cell that sorts on a numeric key rather than on its text."""
+
+    def __init__(self, text: str, key: float):
+        super().__init__(text)
+        self.key = key
+
+    def __lt__(self, other) -> bool:
+        if isinstance(other, SortItem):
+            return self.key < other.key
+        return super().__lt__(other)
 
 
 class ProcessingWorker(QObject):
@@ -237,11 +301,12 @@ class ProcessingWorker(QObject):
 
 
 class MarkerDialog(QDialog):
-    """Prompts for a label and notes when saving a detected signal."""
+    """Prompts for a label and notes when saving or editing a marker."""
 
-    def __init__(self, event: Dict, parent: Optional[QWidget] = None):
+    def __init__(self, event: Dict, parent: Optional[QWidget] = None,
+                 label: Optional[str] = None, notes: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("Save marker")
+        self.setWindowTitle("Save marker" if label is None else "Edit marker")
         self.setMinimumWidth(400)
         self.event = event
 
@@ -253,7 +318,11 @@ class MarkerDialog(QDialog):
         form.setLabelAlignment(Qt.AlignLeft)
 
         self.label_edit = QLineEdit()
-        self.label_edit.setText("{0:.4f} MHz".format(event["center_hz"] / 1e6))
+        if label is None:
+            # A channel name where there is one, since that is what the operator
+            # will say aloud and what the report reader recognises.
+            label = event.get("channel") or "{0:.4f} MHz".format(event["center_hz"] / 1e6)
+        self.label_edit.setText(label)
         self.label_edit.selectAll()
         form.addRow("Label", self.label_edit)
 
@@ -261,12 +330,13 @@ class MarkerDialog(QDialog):
         # from the click, and are recorded exactly as measured.
         measured = [
             ("Center", "{0:.6f} MHz".format(event["center_hz"] / 1e6)),
-            ("Occupied BW", "{0:.2f} kHz".format(event.get("occupied_bw_hz", 0) / 1e3)),
-            ("Peak", "{0:.1f} dBFS".format(event.get("peak_dbfs", 0))),
-            ("SNR", "{0:.1f} dB".format(event.get("snr_db", 0))),
-            ("Duration", "{0:.3f} s".format(event.get("duration_s", 0))),
-            ("Class", event.get("classification", "unknown")),
-            ("Band", event.get("band_name", "")),
+            ("Channel", event.get("channel") or "-"),
+            ("Occupied BW", "{0:.2f} kHz".format((event.get("occupied_bw_hz") or 0) / 1e3)),
+            ("Peak", "{0:.1f} dBFS".format(event.get("peak_dbfs") or 0)),
+            ("SNR", "{0:.1f} dB".format(event.get("snr_db") or 0)),
+            ("Duration", "{0:.3f} s".format(event.get("duration_s") or 0)),
+            ("Class", event.get("classification") or "unknown"),
+            ("Band", event.get("band_name") or ""),
         ]
         mono = QFont("Monospace", 9)
         mono.setStyleHint(QFont.TypeWriter)
@@ -290,6 +360,7 @@ class MarkerDialog(QDialog):
         notes_caption.setObjectName("value")
         layout.addWidget(notes_caption)
         self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setPlainText(notes)
         self.notes_edit.setMaximumHeight(90)
         layout.addWidget(self.notes_edit)
 
@@ -307,7 +378,9 @@ class MainWindow(QMainWindow):
 
     def __init__(self, sweep_engine, detector: BurstDetector, store: Store,
                  preset_key: str = band_plan.DEFAULT_PRESET_KEY,
-                 reset_layout: bool = False):
+                 reset_layout: bool = False,
+                 gain: Optional[GainProfile] = None,
+                 plan_override: Optional[List] = None):
         super().__init__()
         self.setWindowTitle("Red Cell Security  RF Spectrum Analyzer")
         self.setStyleSheet(STYLE)
@@ -325,6 +398,25 @@ class MainWindow(QMainWindow):
         self.detector = detector
         self.store = store
         self.preset_key = preset_key
+        self._initial_gain = gain or GainProfile()
+
+        # The plan in force. Bands carry the channel names and the expected
+        # demodulation, segments say which dwell a given frequency falls in.
+        self._bands: List = []
+        self._channel_bands: List = []
+        self._segments: List = []
+
+        # One record per frequency, built from every detection. This is what the
+        # Activity tab shows, in place of a row per key-up.
+        self._activity: List[Dict] = []
+        self._activity_dirty = False
+
+        # Health tracking for the status bar. Counters are cumulative, so a
+        # warning is raised on a rise since the last look and held briefly.
+        self._seen_overload = 0
+        self._seen_lost = 0
+        self._overload_until = 0.0
+        self._lost_until = 0.0
 
         self._active_events: Dict[int, Dict] = {}
         # Detections that have ended but are being retained for the record. Kept
@@ -344,7 +436,13 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._start_worker()
-        self._apply_preset(preset_key, initial=True)
+        if plan_override is not None:
+            # A replay is bound to the plan inside the recording.
+            self._install_plan(plan_override, band_plan.sweep_metrics(plan_override))
+        else:
+            self._apply_preset(preset_key, initial=True)
+        self._restore_detector()
+        self._load_session_view()
 
         # Restored last, once every widget the saved state refers to exists.
         # Restoring earlier silently discards the parts that name widgets not yet
@@ -375,7 +473,21 @@ class MainWindow(QMainWindow):
         # control dock past the edge of the screen.
         self.readout.setMinimumWidth(1)
         self.readout.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        layout.addWidget(self.readout)
+
+        # Freezes the picture, not the receiver. Sweeping, detection, and
+        # recording all continue underneath, so nothing is missed while a
+        # transient is being read off the display.
+        self.pause_button = QPushButton("Pause")
+        self.pause_button.setCheckable(True)
+        self.pause_button.setFixedWidth(72)
+        self.pause_button.setToolTip("Freeze the display. Detection keeps running. Space.")
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.pause_button.toggle)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        top_row.addWidget(self.readout, 1)
+        top_row.addWidget(self.pause_button)
+        layout.addLayout(top_row)
 
         self.display = SpectrumDisplay()
         self.display.hover_changed.connect(self._on_hover)
@@ -384,6 +496,15 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
+        # Permanent widgets rather than a message, so the health state is always
+        # on screen and transient messages no longer get overwritten twice a
+        # second by the statistics refresh.
+        self.stats_label = QLabel()
+        self.stats_label.setObjectName("value")
+        self.health_label = QLabel("OK")
+        self.health_label.setObjectName("health_ok")
+        self.statusBar().addPermanentWidget(self.stats_label)
+        self.statusBar().addPermanentWidget(self.health_label)
         self._build_dock()
 
     def _build_dock(self) -> None:
@@ -400,8 +521,9 @@ class MainWindow(QMainWindow):
         # expanded, so it scrolls. Without this the lower controls are simply
         # clipped away with nothing to indicate they exist.
         tabs.addTab(self._scrollable(self._build_config_tab()), "Config")
-        tabs.addTab(self._build_events_tab(), "Events")
+        tabs.addTab(self._build_activity_tab(), "Activity")
         tabs.addTab(self._build_markers_tab(), "Markers")
+        tabs.addTab(self._scrollable(self._build_session_tab()), "Session")
 
         dock.setWidget(tabs)
         dock.setMinimumWidth(300)
@@ -410,6 +532,17 @@ class MainWindow(QMainWindow):
         # Given a width proportional to the window rather than a fixed one, so a
         # small display keeps most of its pixels for the spectrum.
         self.resizeDocks([dock], [max(340, min(460, self.width() // 3))], Qt.Horizontal)
+
+    @staticmethod
+    def _compact(combo: QComboBox) -> QComboBox:
+        """Stop a combo box sizing itself to its longest entry.
+
+        Left alone, one long preset or port name sets the minimum width of the
+        whole dock and pushes the controls beside it off the edge.
+        """
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        return combo
 
     @staticmethod
     def _scrollable(page: QWidget) -> QScrollArea:
@@ -443,7 +576,7 @@ class MainWindow(QMainWindow):
 
         port_row = QHBoxLayout()
         port_row.setSpacing(6)
-        self.listener_port = QComboBox()
+        self.listener_port = self._compact(QComboBox())
         self.listener_port.setToolTip(
             "Serial port of the PortaPack. It must be in normal Mayhem mode, not "
             "HackRF mode, since the console is unavailable in HackRF mode."
@@ -505,7 +638,7 @@ class MainWindow(QMainWindow):
         self.listener_stop.setEnabled(False)
         self._show_listener_state(state)
 
-    def _show_listener_state(self, state) -> None:
+    def _show_listener_state(self, state, expected_mode: str = "") -> None:
         if state.missing:
             self.listener_status.setText("connected, firmware too old")
             self.listener_status.setToolTip(state.message)
@@ -513,6 +646,11 @@ class MainWindow(QMainWindow):
         text = "{0}\n{1:.6f} MHz  {2}".format(
             state.app_name or "no app", state.frequency_hz / 1e6,
             state.modulation or "mode unknown")
+        # The console can set frequency but not demodulation, so a mismatch is
+        # reported for the operator to correct on the device. Without this an AM
+        # airband channel tuned in NBFM is silence that looks like a dead channel.
+        if expected_mode and state.modulation and state.modulation != expected_mode:
+            text += "\nset {0} on the PortaPack".format(expected_mode)
         self.listener_status.setText(text)
         self.listener_status.setToolTip(
             "{0}\nport {1}\n{2}".format(state.firmware, state.port, state.message or ""))
@@ -535,7 +673,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Listener", str(exc))
             self._show_listener_state(self.listener.state)
             return
-        self._show_listener_state(self.listener.state)
+        expected = ""
+        for band in self._bands:
+            if band.start_hz <= frequency_hz <= band.stop_hz:
+                expected = band_plan.expected_modulation(band)
+                break
+        self._show_listener_state(self.listener.state, expected)
         self.listener_stop.setEnabled(True)
         self.statusBar().showMessage(
             "listening {0:.6f} MHz{1}".format(tuned / 1e6,
@@ -546,14 +689,16 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(box)
         layout.setSpacing(6)
 
-        self.region_combo = QComboBox()
-        self.region_combo.addItems(["US", "EU", "SA", "GLOBAL"])
-        self.region_combo.currentTextChanged.connect(self._populate_presets)
+        self.region_combo = self._compact(QComboBox())
+        for code, name in band_plan.list_regions():
+            self.region_combo.addItem(name, code)
+        self.region_combo.currentIndexChanged.connect(
+            lambda _index: self._populate_presets(self.region_combo.currentData()))
         layout.addWidget(self.region_combo)
 
         preset_row = QHBoxLayout()
         preset_row.setSpacing(6)
-        self.preset_combo = QComboBox()
+        self.preset_combo = self._compact(QComboBox())
         apply_button = QPushButton("Apply")
         apply_button.setFixedWidth(64)
         apply_button.clicked.connect(self._on_apply_preset)
@@ -595,11 +740,12 @@ class MainWindow(QMainWindow):
             self.metrics_grid.addRow(caption, field)
         layout.addLayout(self.metrics_grid)
 
-        # Present only when a plan genuinely warrants a warning, and truncated to
-        # one line with the full text on hover.
+        # Present only when a plan genuinely warrants a warning, and shown in
+        # full. These are the messages that say the plan cannot see short
+        # transmissions, which is the last thing to hide behind a hover.
         self.warning_label = QLabel()
         self.warning_label.setObjectName("alert")
-        self.warning_label.setWordWrap(False)
+        self.warning_label.setWordWrap(True)
         self.warning_label.hide()
         layout.addWidget(self.warning_label)
         return box
@@ -612,6 +758,7 @@ class MainWindow(QMainWindow):
 
         self.amp_combo = QComboBox()
         self.amp_combo.addItems(["off", "14 dB"])
+        self.amp_combo.setCurrentIndex(1 if self._initial_gain.amp_db else 0)
         self.amp_combo.setToolTip(
             "Front end amplifier. Off by default because it overloads readily in "
             "dense RF, and the loss of segment wide dynamic range usually costs "
@@ -619,11 +766,11 @@ class MainWindow(QMainWindow):
         )
         layout.addRow("Amp", self.amp_combo)
 
-        self.lna_slider, lna_row = self._make_slider(0, 40, 8, 16)
+        self.lna_slider, lna_row = self._make_slider(0, 40, 8, self._initial_gain.lna_db)
         self.lna_slider.setToolTip("Intermediate frequency gain, 0 to 40 dB in 8 dB steps.")
         layout.addRow("LNA", lna_row)
 
-        self.vga_slider, vga_row = self._make_slider(0, 62, 2, 20)
+        self.vga_slider, vga_row = self._make_slider(0, 62, 2, self._initial_gain.vga_db)
         self.vga_slider.setToolTip("Baseband gain, 0 to 62 dB in 2 dB steps.")
         layout.addRow("VGA", vga_row)
 
@@ -731,7 +878,7 @@ class MainWindow(QMainWindow):
 
         raster_row = QHBoxLayout()
         raster_row.setSpacing(6)
-        self.raster_combo = QComboBox()
+        self.raster_combo = self._compact(QComboBox())
         for key, raster in calibrate.RASTERS.items():
             self.raster_combo.addItem(raster.name, key)
         run_button = QPushButton("Run")
@@ -806,6 +953,7 @@ class MainWindow(QMainWindow):
         self.store.set_ppm_correction(result.ppm)
         # Every tuned frequency shifts, so floors learned at the old tuning no
         # longer describe the same bins.
+        self._flush_active()
         self.detector.reset()
         if self.display.composite is not None:
             self.display.composite.reset()
@@ -849,39 +997,115 @@ class MainWindow(QMainWindow):
         row.addWidget(label)
         return slider, container
 
-    def _build_events_tab(self) -> QWidget:
+    def _build_activity_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        self.events_table = QTableWidget(0, 6)
-        self.events_table.setHorizontalHeaderLabels(
-            ["Freq MHz", "BW kHz", "SNR", "Class", "Dur s", "Band"]
+        self.activity_table = QTableWidget(0, 6)
+        self.activity_table.setHorizontalHeaderLabels(
+            ["Freq MHz", "Channel", "Hits", "Air s", "Last", "SNR"]
         )
-        self.events_table.setAlternatingRowColors(True)
-        self.events_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.events_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.events_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.events_table.setToolTip("Double click an event to save it as a marker.")
-        self.events_table.itemDoubleClicked.connect(self._on_event_double_click)
-        layout.addWidget(self.events_table)
+        self.activity_table.setAlternatingRowColors(True)
+        self.activity_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.activity_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.activity_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.activity_table.verticalHeader().hide()
+        # Every column sized to its content, so no figure is ever cut short. At
+        # the narrowest dock width the table scrolls sideways instead.
+        header = self.activity_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setMinimumSectionSize(34)
+        self.activity_table.setSortingEnabled(True)
+        # Most recently heard first, which on arrival at a site is the question
+        # being asked. Click a header to rank by hits or airtime instead.
+        self.activity_table.sortByColumn(4, Qt.DescendingOrder)
+        self.activity_table.setToolTip(
+            "One row per frequency. Highlighted rows are transmitting now. "
+            "Double click a row to save it as a marker.")
+        self.activity_table.itemDoubleClicked.connect(lambda _item: self._mark_selected_activity())
+        layout.addWidget(self.activity_table)
 
+        row = QHBoxLayout()
+        row.setSpacing(6)
         listen_button = QPushButton("Listen to selected")
-        listen_button.clicked.connect(self._listen_selected_event)
-        layout.addWidget(listen_button)
+        listen_button.clicked.connect(self._listen_selected_activity)
+        mark_button = QPushButton("Save marker")
+        mark_button.clicked.connect(self._mark_selected_activity)
+        row.addWidget(listen_button, 1)
+        row.addWidget(mark_button)
+        layout.addLayout(row)
         return page
 
-    def _listen_selected_event(self) -> None:
-        row = self.events_table.currentRow()
+    def _selected_activity(self) -> Optional[Dict]:
+        row = self.activity_table.currentRow()
         if row < 0:
+            return None
+        return self.activity_table.item(row, 0).data(Qt.UserRole)
+
+    def _listen_selected_activity(self) -> None:
+        record = self._selected_activity()
+        if record:
+            self._listen_to(record["center_hz"], record["channel"] or record["band_name"])
+
+    def _mark_selected_activity(self) -> None:
+        """Save the selected frequency as a marker, carrying its measurements."""
+        record = self._selected_activity()
+        if not record:
             return
-        event = self.events_table.item(row, 0).data(Qt.UserRole)
-        if event:
-            # The averaged centre rather than the latest measurement, since a
-            # modulated signal's instantaneous centroid moves with its content.
-            centre = event.get("center_mean_hz") or event["center_hz"]
-            self._listen_to(centre, event.get("band_name", ""))
+        self._save_marker({
+            "center_hz": record["center_hz"],
+            "channel": record["channel"],
+            "occupied_bw_hz": record["occupied_bw_hz"],
+            "peak_dbfs": record["peak_dbfs"],
+            "floor_dbfs": record["floor_dbfs"],
+            "snr_db": record["best_snr_db"],
+            "first_seen": record["first_seen"],
+            "last_seen": record["last_seen"],
+            "duration_s": record["airtime_s"],
+            "frame_count": record["hits"],
+            "classification": record["classification"],
+            "band_name": record["band_name"],
+            "antenna_note": record["antenna_note"],
+        })
+
+    def _refresh_activity(self) -> None:
+        """Redraw the activity table from the records, keeping sort and selection."""
+        self._activity_dirty = False
+        table = self.activity_table
+        selected = self._selected_activity()
+
+        # Sorting is suspended while rows are written. Left on, the table
+        # reorders after every cell and the remaining cells of that row land on
+        # whichever row has taken its place.
+        table.setSortingEnabled(False)
+        table.setRowCount(len(self._activity))
+        live = QBrush(QColor("#4ec9b0"))
+        for row, record in enumerate(self._activity):
+            cells = [
+                SortItem("{0:.4f}".format(record["center_hz"] / 1e6), record["center_hz"]),
+                QTableWidgetItem(record["channel"]),
+                SortItem(str(record["hits"]), record["hits"]),
+                SortItem("{0:.1f}".format(record["airtime_s"]), record["airtime_s"]),
+                SortItem(local_clock(record["last_seen"]), record["last_seen"]),
+                SortItem("{0:.0f}".format(record["best_snr_db"]), record["best_snr_db"]),
+            ]
+            cells[0].setData(Qt.UserRole, record)
+            for column, item in enumerate(cells):
+                item.setToolTip("{0}   {1:.1f} kHz wide   first heard {2}".format(
+                    record["band_name"], record["occupied_bw_hz"] / 1e3,
+                    local_clock(record["first_seen"])))
+                if record["active"]:
+                    item.setForeground(live)
+                table.setItem(row, column, item)
+        table.setSortingEnabled(True)
+
+        if selected is not None:
+            for row in range(table.rowCount()):
+                if table.item(row, 0).data(Qt.UserRole) is selected:
+                    table.selectRow(row)
+                    break
 
     def _build_markers_tab(self) -> QWidget:
         page = QWidget()
@@ -890,7 +1114,10 @@ class MainWindow(QMainWindow):
         layout.setSpacing(6)
 
         self.markers_table = QTableWidget(0, 4)
-        self.markers_table.setHorizontalHeaderLabels(["Label", "Freq MHz", "BW kHz", "Class"])
+        self.markers_table.setHorizontalHeaderLabels(["Label", "Freq MHz", "Channel", "Seen"])
+        self.markers_table.verticalHeader().hide()
+        self.markers_table.setToolTip("Double click a marker to edit its label and notes.")
+        self.markers_table.itemDoubleClicked.connect(lambda _item: self._edit_marker())
         self.markers_table.setAlternatingRowColors(True)
         self.markers_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.markers_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -912,24 +1139,223 @@ class MainWindow(QMainWindow):
         layout.addLayout(listen_row)
 
         row = QHBoxLayout()
+        row.setSpacing(6)
+        edit_button = QPushButton("Edit")
+        edit_button.clicked.connect(self._edit_marker)
+        clip_button = QPushButton("Record clip")
+        clip_button.setToolTip(
+            "Record {0:.0f} seconds of raw IQ from the sweep segment containing the "
+            "selected marker, beside the session database.".format(CLIP_SECONDS))
+        clip_button.clicked.connect(self._record_clip)
         delete_button = QPushButton("Delete")
         delete_button.clicked.connect(self._delete_marker)
-        export_button = QPushButton("Export CSV")
-        export_button.clicked.connect(self._export_markers)
+        row.addWidget(edit_button)
+        row.addWidget(clip_button)
         row.addWidget(delete_button)
-        row.addWidget(export_button)
         layout.addLayout(row)
         return page
 
-    def _listen_selected_marker(self) -> None:
+    def _selected_marker(self) -> Optional[Dict]:
         row = self.markers_table.currentRow()
         if row < 0:
-            return
+            return None
         marker_id = self.markers_table.item(row, 0).data(Qt.UserRole)
         for marker in self.store.list_markers():
             if marker["id"] == marker_id:
-                self._listen_to(marker["center_hz"], marker["label"])
+                return marker
+        return None
+
+    def _edit_marker(self) -> None:
+        marker = self._selected_marker()
+        if marker is None:
+            return
+        dialog = MarkerDialog(marker, self, label=marker["label"], notes=marker["notes"] or "")
+        if dialog.exec() != QDialog.Accepted:
+            return
+        label, notes = dialog.values()
+        if label:
+            self.store.update_marker(marker["id"], label, notes)
+            self._refresh_markers()
+
+    def _record_clip(self, path: Optional[str] = None) -> None:
+        """Record a short raw IQ clip of the segment holding the selected marker.
+
+        One segment for a few seconds rather than the whole plan until stopped.
+        That is small enough to keep as evidence against a marker, and it replays
+        through --replay as a plan of its own.
+        """
+        marker = self._selected_marker()
+        if marker is None:
+            return
+        segment = None
+        for candidate in self._segments:
+            if candidate.usable_start_hz <= marker["center_hz"] <= candidate.usable_stop_hz:
+                segment = candidate
+                break
+        if segment is None:
+            QMessageBox.information(self, "Record clip",
+                                    "That marker is outside the band plan being swept.")
+            return
+        if self.engine.recorder is not None:
+            QMessageBox.information(self, "Record clip", "A recording is already running.")
+            return
+
+        if not path:
+            path = os.path.join(
+                os.path.dirname(os.path.abspath(self.store.path)),
+                "clip_{0:.4f}MHz_{1}.iq".format(
+                    marker["center_hz"] / 1e6, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
+        try:
+            recorder = IQRecorder(
+                path, [segment], gain=self._current_gain().to_dict(),
+                max_seconds=CLIP_SECONDS, max_bytes=CLIP_MAX_BYTES,
+                notes="clip for marker {0} at {1:.6f} MHz".format(
+                    marker["label"], marker["center_hz"] / 1e6))
+        except OSError as exc:
+            QMessageBox.warning(self, "Record clip", str(exc))
+            return
+        self.engine.set_recorder(recorder)
+        self.statusBar().showMessage("recording clip to {0}".format(path), 6000)
+
+    def _build_session_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(10)
+
+        details = QGroupBox("Details")
+        form = QFormLayout(details)
+        form.setSpacing(6)
+        form.setLabelAlignment(Qt.AlignLeft)
+        self.session_fields = {}
+        for key, caption, hint in (
+                ("name", "Name", ""), ("country", "Country", ""), ("site", "Site", ""),
+                ("operator", "Operator", ""), ("antenna", "Antenna", ""),
+                ("position", "Position", "latitude, longitude"), ("notes", "Notes", "")):
+            field = QLineEdit()
+            field.setPlaceholderText(hint)
+            self.session_fields[key] = field
+            form.addRow(caption, field)
+        save_button = QPushButton("Save details")
+        save_button.clicked.connect(self._save_session_details)
+        form.addRow(save_button)
+        layout.addWidget(details)
+
+        earlier = QGroupBox("Sessions")
+        earlier_layout = QVBoxLayout(earlier)
+        earlier_layout.setSpacing(6)
+        self.session_combo = self._compact(QComboBox())
+        resume_button = QPushButton("Resume selected")
+        resume_button.setToolTip(
+            "Continue an earlier session. Its markers and activity come back and "
+            "new records are added to it.")
+        resume_button.clicked.connect(self._resume_selected_session)
+        earlier_layout.addWidget(self.session_combo)
+        earlier_layout.addWidget(resume_button)
+        layout.addWidget(earlier)
+
+        export = QGroupBox("Export")
+        export_layout = QVBoxLayout(export)
+        export_layout.setSpacing(6)
+        for caption, kind in (("Report", "report"), ("Markers CSV", "markers"),
+                              ("Activity CSV", "activity")):
+            button = QPushButton(caption)
+            button.clicked.connect(lambda _checked=False, k=kind: self._export(k))
+            export_layout.addWidget(button)
+        layout.addWidget(export)
+        layout.addStretch(1)
+        return page
+
+    def _load_session_view(self) -> None:
+        """Point the Session, Activity, and Markers tabs at the active session."""
+        session = self.store.get_session()
+        for key in ("name", "country", "site", "operator", "antenna", "notes"):
+            self.session_fields[key].setText(str(session.get(key) or ""))
+        position = ""
+        if session.get("latitude") is not None and session.get("longitude") is not None:
+            position = "{0:.5f}, {1:.5f}".format(session["latitude"], session["longitude"])
+        self.session_fields["position"].setText(position)
+
+        self.session_combo.clear()
+        for entry in self.store.list_sessions():
+            self.session_combo.addItem(
+                "{0}   {1} markers, {2} detections{3}".format(
+                    entry["name"], entry["marker_count"], entry["event_count"],
+                    "   current" if entry["id"] == self.store.session_id else ""),
+                entry["id"])
+
+        self._activity = report.summarize(self.store.list_events())
+        self._refresh_activity()
+        self._refresh_markers()
+
+    def _save_session_details(self) -> None:
+        fields = {key: self.session_fields[key].text().strip()
+                  for key in ("name", "country", "site", "operator", "antenna", "notes")}
+        if not fields["name"]:
+            QMessageBox.warning(self, "Session", "A session needs a name.")
+            return
+        position = self.session_fields["position"].text().strip()
+        fields["latitude"] = fields["longitude"] = None
+        if position:
+            try:
+                latitude, longitude = (float(part) for part in position.split(","))
+                if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+                    raise ValueError
+            except ValueError:
+                QMessageBox.warning(self, "Session",
+                                    "Position is latitude, longitude in decimal degrees.")
                 return
+            fields["latitude"], fields["longitude"] = latitude, longitude
+        self.store.update_session(fields)
+        # Who and where carry over to the next session on this kit. The name,
+        # notes, and position belong to this one alone.
+        for key in ("country", "site", "operator", "antenna"):
+            self._settings.setValue("meta/{0}".format(key), fields[key])
+        self._load_session_view()
+        self.statusBar().showMessage("session details saved", 3000)
+
+    def _resume_selected_session(self) -> None:
+        session_id = self.session_combo.currentData()
+        if session_id is None or session_id == self.store.session_id:
+            return
+        self._flush_active()
+        self.store.flush()
+        if self.store.resume_session(session_id):
+            self._held_events.clear()
+            self._update_held_label()
+            self._load_session_view()
+            self.statusBar().showMessage(
+                "resumed {0}".format(self.store.get_session().get("name", "")), 4000)
+
+    def _export(self, kind: str, path: Optional[str] = None) -> None:
+        """Write the report or one of the CSV exports for the active session."""
+        self.store.flush()
+        session = self.store.get_session()
+        extension = "html" if kind == "report" else "csv"
+        if not path:
+            suggested = os.path.join(
+                os.path.dirname(os.path.abspath(self.store.path)),
+                "{0}_{1}.{2}".format(session.get("name", "session"), kind, extension))
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export", suggested, "{0} (*.{1})".format(extension.upper(), extension))
+            if not path:
+                return
+        try:
+            if kind == "report":
+                report.export_html(self.store, path, image_png=self.display.capture_png())
+            elif kind == "markers":
+                report.export_markers_csv(self.store, path)
+            else:
+                report.export_activity_csv(self.store, path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export", str(exc))
+            return
+        self.statusBar().showMessage("exported {0}".format(path), 6000)
+
+    def _listen_selected_marker(self) -> None:
+        marker = self._selected_marker()
+        if marker is not None:
+            self._listen_to(marker["center_hz"], marker["label"])
 
     def _start_worker(self) -> None:
         """Move the processing worker onto its own QThread and start it."""
@@ -946,6 +1372,29 @@ class MainWindow(QMainWindow):
         self.preset_combo.clear()
         for preset in band_plan.list_presets(region):
             self.preset_combo.addItem(preset.name, preset.key)
+        self._refresh_channel_bands()
+
+    def _refresh_channel_bands(self) -> None:
+        """Choose which bands name channels for the plan in force.
+
+        The plan's own bands where they carry a numbering. A generic plan such as
+        a custom range or the handheld tuning range has none, so it borrows the
+        numbering of the selected region, which is what the operator has said
+        they are standing in.
+        """
+        named = [band for band in self._bands if band.channels]
+        if not named:
+            region = self.region_combo.currentData()
+            named = [band for preset in band_plan.list_presets(region)
+                     for band in preset.bands if band.channels]
+        self._channel_bands = named
+        self.display.channel_lookup = lambda hz: band_plan.channel_name(hz, self._channel_bands)
+
+    def _tag(self, event: Dict) -> Dict:
+        """Attach the channel name to a detection."""
+        event["channel"] = band_plan.channel_name(
+            float(event.get("center_mean_hz") or event["center_hz"]), self._channel_bands)
+        return event
 
     def _on_apply_preset(self) -> None:
         key = self.preset_combo.currentData()
@@ -964,11 +1413,20 @@ class MainWindow(QMainWindow):
         preset = band_plan.get_preset(key)
 
         if initial:
-            self.region_combo.setCurrentText(preset.region)
+            self.region_combo.setCurrentIndex(max(0, self.region_combo.findData(preset.region)))
             self._populate_presets(preset.region)
             index = self.preset_combo.findData(key)
             if index >= 0:
                 self.preset_combo.setCurrentIndex(index)
+
+        self._bands = list(preset.bands)
+        self._settings.setValue("plan/preset", key)
+        self.store.update_session({"preset_key": key})
+        # The broadcast grid follows the region, so calibration does not depend
+        # on the operator knowing that Japan and the Americas differ.
+        raster = self.raster_combo.findData(calibrate.recommended_raster(preset.region, key))
+        if raster >= 0:
+            self.raster_combo.setCurrentIndex(raster)
 
         # Antenna notes travel with the band so that events and markers record
         # what was connected when a level was measured.
@@ -993,20 +1451,28 @@ class MainWindow(QMainWindow):
             return
 
         self.preset_key = "custom"
+        self._bands = []
+        self.store.update_session({"preset_key": "custom {0:.3f} to {1:.3f} MHz".format(
+            start_hz / 1e6, stop_hz / 1e6)})
         self.detector.antenna_notes = {}
         self._install_plan(segments, metrics)
 
     def _install_plan(self, segments: List, metrics) -> None:
         """Push a new segment plan to the engine, display, and detector."""
+        # Transmissions still open under the old plan are written out first.
+        # Their record would otherwise be lost with the detector state.
+        self._flush_active()
+        self._segments = list(segments)
+        self._refresh_channel_bands()
         self.engine.set_segments(segments)
         self.display.set_plan(segments)
         # State learned under the previous plan describes different frequencies
         # and different sample rates, so it is discarded rather than carried over.
+        # The activity table is kept, since it is the record of the session and
+        # not of one plan.
         self.detector.reset()
-        self._active_events.clear()
         self._held_events.clear()
         self._update_held_label()
-        self.events_table.setRowCount(0)
 
         self.metric_fields["segments"].setText("{0}".format(metrics.segment_count))
         self.metric_fields["span"].setText("{0:.1f} MHz".format(metrics.total_span_hz / 1e6))
@@ -1015,22 +1481,26 @@ class MainWindow(QMainWindow):
         self.metric_fields["rbw"].setText("{0:.0f} Hz".format(metrics.coarsest_rbw_hz))
 
         if metrics.warnings:
-            joined = "  ".join(metrics.warnings)
-            self.warning_label.setText(
-                (joined[:44] + "...") if len(joined) > 44 else joined)
-            self.warning_label.setToolTip("\n\n".join(metrics.warnings))
+            self.warning_label.setText("\n\n".join(metrics.warnings))
             self.warning_label.show()
         else:
             self.warning_label.hide()
         self._refresh_markers()
 
-    def _apply_gain(self) -> None:
-        gain = GainProfile(
+    def _current_gain(self) -> GainProfile:
+        return GainProfile(
             amp_db=14 if self.amp_combo.currentIndex() == 1 else 0,
             lna_db=self.lna_slider.value(),
             vga_db=self.vga_slider.value(),
-        )
+        ).clamp()
+
+    def _apply_gain(self) -> None:
+        gain = self._current_gain()
         self.engine.set_gain(gain)
+        self._settings.setValue("gain/amp", bool(gain.amp_db))
+        self._settings.setValue("gain/lna", gain.lna_db)
+        self._settings.setValue("gain/vga", gain.vga_db)
+        self._flush_active()
         # Every level in the frame shifts by the gain delta, so a floor learned at
         # the old setting is wrong by that amount and would blind or flood the
         # detector until it reconverged.
@@ -1056,10 +1526,14 @@ class MainWindow(QMainWindow):
     @Slot(dict)
     def _on_events(self, result: Dict) -> None:
         for event in result["opened"]:
-            self._active_events[event["event_id"]] = event
-            self._add_event_row(event)
+            self._active_events[event["event_id"]] = self._tag(event)
+            report.merge_activity(self._activity, event, closed=False, count_hit=True)
+            self._activity_dirty = True
         for event in result["closed"]:
-            self._active_events.pop(event["event_id"], None)
+            if self._active_events.pop(event["event_id"], None) is None:
+                # Opened before the last flush and already written out by it.
+                continue
+            self._record_closed(self._tag(event))
             if self.hold_events_check.isChecked():
                 held = dict(event)
                 held["classification"] = "held"
@@ -1072,42 +1546,42 @@ class MainWindow(QMainWindow):
                     del self._held_events[oldest]
                 self._update_held_label()
 
+    def _record_closed(self, event: Dict) -> None:
+        """Add a finished transmission to the activity table and the database."""
+        report.merge_activity(self._activity, event, closed=True, count_hit=False)
+        self._activity_dirty = True
+        self.store.save_event(event)
+
+        if len(self._activity) > MAX_ACTIVITY_ROWS:
+            idle = [r for r in self._activity if not r["active"]]
+            if idle:
+                self._activity.remove(min(idle, key=lambda r: (r["hits"], r["last_seen"])))
+
+    def _flush_active(self) -> None:
+        """Write out transmissions still open, ahead of a detector reset.
+
+        A reset discards open events without ever reporting them closed. The
+        detector's current measurement is used rather than the snapshot taken
+        when each one opened, so the recorded duration is the real one.
+        """
+        current = {event["event_id"]: event for event in self.detector.active_events()}
+        for event_id, opened in list(self._active_events.items()):
+            self._record_closed(self._tag(current.get(event_id, opened)))
+        self._active_events.clear()
+
     @Slot(str)
     def _on_worker_error(self, message: str) -> None:
         self.statusBar().showMessage(message, 5000)
-
-    def _add_event_row(self, event: Dict) -> None:
-        """Insert a detection at the top of the live event table."""
-        self.events_table.insertRow(0)
-        cells = [
-            "{0:.4f}".format(event["center_hz"] / 1e6),
-            "{0:.1f}".format(event.get("occupied_bw_hz", 0) / 1e3),
-            "{0:.1f}".format(event.get("snr_db", 0)),
-            event.get("classification", "unknown"),
-            "{0:.2f}".format(event.get("duration_s", 0)),
-            event.get("band_name", ""),
-        ]
-        for column, text in enumerate(cells):
-            item = QTableWidgetItem(text)
-            if column == 0:
-                item.setData(Qt.UserRole, event)
-            self.events_table.setItem(0, column, item)
-
-        while self.events_table.rowCount() > MAX_EVENT_ROWS:
-            self.events_table.removeRow(self.events_table.rowCount() - 1)
-
-    def _on_event_double_click(self, item: QTableWidgetItem) -> None:
-        event = self.events_table.item(item.row(), 0).data(Qt.UserRole)
-        if event:
-            self._save_marker(event)
 
     def _on_hover(self, info: Dict) -> None:
         """Update the frequency readout from a pointer position."""
         self._last_hover = info
         self.readout.setText(
-            "{0:.6f} MHz   level {1:.1f}   peak {2:.1f}   "
-            "floor {3:.1f} dBFS   RBW {4:.0f} Hz   {5}".format(
-                info["hz"] / 1e6, info["level_dbfs"], info["peak_dbfs"],
+            "{0:.6f} MHz   {1}level {2:.1f}   peak {3:.1f}   "
+            "floor {4:.1f} dBFS   RBW {5:.0f} Hz   {6}".format(
+                info["hz"] / 1e6,
+                "{0}   ".format(info["channel"]) if info["channel"] else "",
+                info["level_dbfs"], info["peak_dbfs"],
                 info["floor_dbfs"], info["rbw_hz"], info["band_name"],
             )
         )
@@ -1160,7 +1634,7 @@ class MainWindow(QMainWindow):
                 "band_name": info.get("band_name", ""),
                 "antenna_note": "",
             }
-        self._save_marker(best)
+        self._save_marker(self._tag(dict(best)))
 
     def _save_marker(self, event: Dict) -> None:
         dialog = MarkerDialog(event, self)
@@ -1184,13 +1658,14 @@ class MainWindow(QMainWindow):
             cells = [
                 marker["label"],
                 "{0:.6f}".format(marker["center_hz"] / 1e6),
-                "{0:.1f}".format((marker["occupied_bw_hz"] or 0) / 1e3),
-                marker["classification"] or "",
+                marker.get("channel") or "",
+                local_clock(marker.get("last_seen") or marker.get("created_at")),
             ]
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if column == 0:
                     item.setData(Qt.UserRole, marker["id"])
+                    item.setToolTip(marker.get("notes") or "")
                 self.markers_table.setItem(row, column, item)
         self.display.show_saved_markers(markers)
 
@@ -1202,12 +1677,9 @@ class MainWindow(QMainWindow):
         self.store.delete_marker(marker_id)
         self._refresh_markers()
 
-    def _export_markers(self) -> None:
-        path = "markers_{0}.csv".format(int(time.time()))
-        count = self.store.export_session_csv(path)
-        self.statusBar().showMessage("exported {0} markers to {1}".format(count, path), 5000)
-
     def _redraw(self) -> None:
+        if self.pause_button.isChecked():
+            return
         self.display.redraw(threshold_offset_db=self.detector.threshold_on_db)
         # Held detections are drawn under the active ones, so current activity is
         # never obscured by the record of past activity.
@@ -1216,30 +1688,63 @@ class MainWindow(QMainWindow):
         )
 
     def _update_stats(self) -> None:
+        """Refresh the health indicator, the counters, and the activity table."""
         stats = self.engine.stats()
-        # Surfaced so a plan change that discards in flight frames is visible
-        # rather than looking like a stall.
-        rejected = 0
-        if self.display.composite is not None:
-            rejected = self.display.composite.rejected_frames
-        # A saturating front end is reported as itself. Without this it presents
-        # as an unexplained absence of detections while a strong emitter is keyed.
+        now = time.time()
+        rejected = self.display.composite.rejected_frames if self.display.composite else 0
+
+        # A saturating front end is reported as itself, with the remedy. Without
+        # this it presents as an unexplained absence of detections while a strong
+        # emitter is keyed.
         overload = self.detector.overload_frames()
+        # Overruns are samples the radio produced and the host failed to take.
+        # Dropped frames are blocks shed because processing fell behind. Both
+        # leave gaps in coverage. The synthetic source is unpaced and outruns the
+        # processing by design, so its drops say nothing and are not counted.
+        lost = stats["overruns"]
+        if not isinstance(self.engine.source, SyntheticSource):
+            lost += stats["dropped_frames"]
+        if overload > self._seen_overload:
+            self._overload_until = now + HEALTH_HOLD_S
+        if lost > self._seen_lost:
+            self._lost_until = now + HEALTH_HOLD_S
+        self._seen_overload, self._seen_lost = overload, lost
+
+        if not stats["connected"]:
+            state, name = "DEVICE DISCONNECTED", "health_bad"
+        elif now < self._overload_until:
+            state, name = "OVERLOAD, REDUCE GAIN", "health_warn"
+        elif now < self._lost_until:
+            state, name = "FALLING BEHIND, COVERAGE GAPS", "health_warn"
+        else:
+            state, name = "OK", "health_ok"
+        if self.pause_button.isChecked():
+            state += "   DISPLAY PAUSED"
+        if self.health_label.text() != state or self.health_label.objectName() != name:
+            self.health_label.setText(state)
+            self.health_label.setObjectName(name)
+            # The colour is selected by object name, so the style is reapplied.
+            self.health_label.setStyleSheet("")
+            self.health_label.style().unpolish(self.health_label)
+            self.health_label.style().polish(self.health_label)
+        self.health_label.setToolTip(
+            "queue {0}\ndropped frames {1}\noverruns {2}\noverloaded visits {3}\n"
+            "stale frames {4}".format(stats["queue_depth"], stats["dropped_frames"],
+                                      stats["overruns"], overload, rejected))
+
         recording = ""
         if stats.get("recording") and self.engine.recorder is not None:
-            rec = self.engine.recorder.stats()
-            recording = "   REC {0} MB ({1}%)".format(rec["megabytes"], rec["percent_full"])
-        self.statusBar().showMessage(
-            "device {0}   sweeps {1}   queue {2}   dropped {3}   overruns {4}   "
-            "ppm {5:+.2f}   active events {6}{7}".format(
-                "connected" if stats["connected"] else "DISCONNECTED",
-                stats["sweeps"], stats["queue_depth"], stats["dropped_frames"],
-                stats["overruns"], stats.get("ppm", 0.0),
-                len(self._active_events),
-                ("   stale {0}".format(rejected) if rejected else "")
-                + ("   OVERLOAD {0}".format(overload) if overload else ""),
-            ) + recording
-        )
+            recording = "   REC {0} MB".format(self.engine.recorder.stats()["megabytes"])
+        self.stats_label.setText(
+            "sweeps {0}   ppm {1:+.2f}   transmitting {2}   frequencies {3}{4}   ".format(
+                stats["sweeps"], stats.get("ppm", 0.0), len(self._active_events),
+                len(self._activity), recording))
+
+        if self._activity_dirty:
+            self._refresh_activity()
+        # Detections are committed in batches. Flushing here bounds what a power
+        # loss or a killed process can cost to half a second of them.
+        self.store.flush()
 
     def _save_layout(self) -> None:
         """Record window, dock, splitter, and panel preferences."""
@@ -1253,7 +1758,28 @@ class MainWindow(QMainWindow):
         settings.setValue("display/persistence", self.persistence_check.isChecked())
         settings.setValue("display/hold_peaks", self.hold_peaks_check.isChecked())
         settings.setValue("display/hold_events", self.hold_events_check.isChecked())
+        settings.setValue("detector/threshold", self.threshold_spin.value())
+        settings.setValue("detector/confirm", self.open_spin.value())
+        settings.setValue("detector/reject", self.reject_check.isChecked())
         settings.sync()
+
+    def _restore_detector(self) -> None:
+        """Reapply detector settings from the last run.
+
+        Set through the controls so their handlers run and the detector actually
+        adopts the value. Independent of the layout, so --reset-layout does not
+        also discard how the detector was tuned for the site.
+        """
+        for key, spin in (("detector/threshold", self.threshold_spin),
+                          ("detector/confirm", self.open_spin)):
+            try:
+                value = int(self._settings.value(key))
+            except (TypeError, ValueError):
+                continue
+            spin.setValue(max(spin.minimum(), min(spin.maximum(), value)))
+        reject = self._settings.value("detector/reject")
+        if reject is not None:
+            self.reject_check.setChecked(reject in (True, "true", "True", 1, "1"))
 
     def _restore_layout(self) -> None:
         """Reapply saved layout, falling back to defaults on anything unusable.
@@ -1336,6 +1862,9 @@ class MainWindow(QMainWindow):
 
         self.redraw_timer.stop()
         self.stats_timer.stop()
+        # Anything still transmitting at shutdown is recorded before the
+        # detector goes away.
+        self._flush_active()
         self.worker.stop()
         self.worker_thread.quit()
         self.worker_thread.wait(3000)
