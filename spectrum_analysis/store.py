@@ -112,6 +112,15 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS flags (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT    NOT NULL,
+    center_hz   REAL    NOT NULL,
+    channel     TEXT    DEFAULT '',
+    label       TEXT    DEFAULT '',
+    created_at  REAL    NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_markers_session ON markers(session_id);
 CREATE INDEX IF NOT EXISTS idx_markers_center  ON markers(session_id, center_hz);
 CREATE INDEX IF NOT EXISTS idx_events_session  ON events(session_id, first_seen);
@@ -128,11 +137,16 @@ ADDED_COLUMNS = (
     ("sessions", "latitude", "REAL"),
     ("sessions", "longitude", "REAL"),
     ("markers", "channel", "TEXT DEFAULT ''"),
+    ("markers", "latitude", "REAL"),
+    ("markers", "longitude", "REAL"),
+    ("events", "latitude", "REAL"),
+    ("events", "longitude", "REAL"),
+    ("sessions", "baseline_id", "INTEGER"),
 )
 
 # Session fields the operator may edit after the session is open.
 SESSION_FIELDS = ("name", "preset_key", "country", "site", "operator", "antenna",
-                  "latitude", "longitude", "notes")
+                  "latitude", "longitude", "notes", "baseline_id")
 
 # Uncommitted detections allowed to accumulate before a commit is forced. A busy
 # band closes events many times a second and a commit per event would put a disk
@@ -322,7 +336,8 @@ class Store:
                 "INSERT INTO events ("
                 "session_id, center_hz, occupied_bw_hz, peak_dbfs, floor_dbfs, snr_db, "
                 "first_seen, last_seen, duration_s, frame_count, classification, "
-                "band_name, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "band_name, channel, latitude, longitude) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     self.session_id,
                     float(event.get("center_mean_hz") or event.get("center_hz", 0.0)),
@@ -337,6 +352,8 @@ class Store:
                     event.get("classification"),
                     event.get("band_name"),
                     event.get("channel", ""),
+                    event.get("latitude"),
+                    event.get("longitude"),
                 ),
             )
             self._pending_events += 1
@@ -405,8 +422,8 @@ class Store:
                 "INSERT INTO markers ("
                 "session_id, label, center_hz, occupied_bw_hz, peak_dbfs, floor_dbfs, "
                 "snr_db, first_seen, last_seen, duration_s, frame_count, classification, "
-                "band_name, antenna_note, notes, created_at, channel"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "band_name, antenna_note, notes, created_at, channel, latitude, longitude"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     self.session_id,
                     label,
@@ -425,6 +442,8 @@ class Store:
                     notes,
                     time.time(),
                     event.get("channel", ""),
+                    event.get("latitude"),
+                    event.get("longitude"),
                 ),
             )
             self._conn.commit()
@@ -456,6 +475,34 @@ class Store:
                 (int(target),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_flags(self) -> List[Dict]:
+        """Every watched and ignored frequency.
+
+        These belong to the kit rather than to one session, since a site repeater
+        worth ignoring today is still worth ignoring on the next visit.
+        """
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM flags ORDER BY center_hz ASC").fetchall()
+        return [dict(row) for row in rows]
+
+    def set_flag(self, kind: str, center_hz: float, channel: str = "",
+                 label: str = "") -> None:
+        """Mark a frequency as watch or ignore."""
+        if kind not in ("watch", "ignore"):
+            raise ValueError("flag kind must be watch or ignore")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO flags (kind, center_hz, channel, label, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (kind, float(center_hz), channel or "", label or "", time.time()))
+            self._conn.commit()
+
+    def clear_flag(self, flag_id: int) -> None:
+        """Remove a watch or ignore entry."""
+        with self._lock:
+            self._conn.execute("DELETE FROM flags WHERE id = ?", (int(flag_id),))
+            self._conn.commit()
 
     def list_sessions(self) -> List[Dict]:
         """Every session with its marker and detection counts, newest first."""

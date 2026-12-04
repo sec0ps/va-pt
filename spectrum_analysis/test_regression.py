@@ -245,6 +245,95 @@ def test_activity_summary_and_exports():
         store.close()
 
 
+def test_baseline_flags_and_maps():
+    with tempfile.TemporaryDirectory() as folder:
+        store = Store(os.path.join(folder, "s.db"))
+
+        def heard(hz, channel="", snr=20, position=None):
+            event = {"center_hz": hz, "channel": channel, "snr_db": snr, "first_seen": 10.0,
+                     "last_seen": 12.0, "duration_s": 2.0, "band_name": "b", "peak_dbfs": -50.0}
+            if position:
+                event["latitude"], event["longitude"] = position
+            store.save_event(event)
+
+        first = store.start_session("monday")
+        heard(476_425_000, "UHF CB 1")
+        heard(430_000_000)
+        second = store.start_session("tuesday", meta={"latitude": -33.80, "longitude": 151.20})
+        store.update_session({"baseline_id": first})
+        heard(476_425_300, "UHF CB 1", snr=10, position=(-33.81, 151.21))
+        heard(476_425_000, "UHF CB 1", snr=30, position=(-33.82, 151.22))
+        heard(433_920_000)
+        store.flush()
+
+        current = report.summarize(store.list_events(second))
+        delta = report.compare(current, report.summarize(store.list_events(first)))
+        assert [round(r["center_hz"]) for r in delta["new"]] == [433_920_000]
+        assert [round(r["center_hz"]) for r in delta["gone"]] == [430_000_000]
+        assert [r["channel"] for r in delta["common"]] == ["UHF CB 1"]
+
+        # A frequency is mapped where it was heard strongest.
+        cb = next(r for r in current if r["channel"] == "UHF CB 1")
+        assert (cb["latitude"], cb["longitude"]) == (-33.82, 151.22)
+
+        store.set_flag("ignore", 433_920_500)
+        store.set_flag("watch", 0, channel="UHF CB 1")
+        flags = store.list_flags()
+        assert report.flag_for(cb, flags)["kind"] == "watch"
+        assert report.flag_for(delta["new"][0], flags)["kind"] == "ignore"
+        store.clear_flag(report.flag_for(cb, flags)["id"])
+        assert report.flag_for(cb, store.list_flags()) is None
+
+        geo, kml, page = (os.path.join(folder, n) for n in ("a.geojson", "a.kml", "r.html"))
+        assert report.export_geojson(store, geo) == 2
+        assert report.export_kml(store, kml) == 2
+        with open(geo, encoding="utf-8") as handle:
+            points = {f["properties"]["frequency_mhz"]: f["geometry"]["coordinates"]
+                      for f in json.load(handle)["features"]}
+        # The one without its own fix falls back to the session position.
+        assert points[433.92] == [151.20, -33.80]
+        with open(kml, encoding="utf-8") as handle:
+            assert "151.220000,-33.820000" in handle.read()
+        report.export_html(store, page)
+        with open(page, encoding="utf-8") as handle:
+            text = handle.read()
+        assert "Compared with baseline monday" in text and "Not heard this session, 1" in text
+        store.close()
+
+
+def test_gps_link_reads_gpsd():
+    import socket
+    import threading
+    import time
+
+    import gps_link
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def serve():
+        client, _ = server.accept()
+        client.recv(100)
+        client.sendall(b'{"class":"VERSION","release":"3"}\n'
+                       b'{"class":"TPV","mode":1}\n'
+                       b'{"class":"TPV","mode":3,"lat":-33.8688,"lon":151.2093}\n')
+        time.sleep(1.0)
+        client.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    link = gps_link.GpsLink(port=server.getsockname()[1])
+    assert link.fix() is None and link.status() == "off"
+    link.start()
+    deadline = time.time() + 5.0
+    while link.fix() is None and time.time() < deadline:
+        time.sleep(0.05)
+    assert link.fix() == {"latitude": -33.8688, "longitude": 151.2093}
+    link.stop()
+    assert link.fix() is None
+    server.close()
+
+
 def test_clip_records_one_segment_and_replays():
     segments, _ = band_plan.plan_from_preset("us_handheld")
     target = next(s for s in segments if s.usable_start_hz <= 462_562_500 <= s.usable_stop_hz)

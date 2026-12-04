@@ -425,6 +425,8 @@ class AgeAxis(pg.AxisItem):
                 labels.append("")
             elif age >= 120:
                 labels.append("{0:.0f}m".format(age / 60.0))
+            elif self.history_rows * self.seconds_per_row < 2.0:
+                labels.append("{0:.2f}s".format(age))
             elif self.history_rows * self.seconds_per_row < 20.0:
                 # A fast plan fills the whole waterfall in a few seconds, and
                 # whole seconds would label several ticks identically.

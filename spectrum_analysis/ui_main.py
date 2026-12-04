@@ -62,8 +62,8 @@ import numpy as np
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-    QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDockWidget, QFileDialog, QFormLayout, QProgressBar, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider,
     QSizePolicy, QSpinBox, QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
@@ -71,6 +71,7 @@ from PySide6.QtWidgets import (
 
 import band_plan
 import calibrate
+import gps_link
 import portapack_link
 import report
 from burst_detect import BurstDetector
@@ -103,6 +104,25 @@ CLIP_MAX_BYTES = 256 * 1024 * 1024
 # Seconds a held detection stays on the display after its transmission ends,
 # unless the operator sets otherwise.
 DEFAULT_HOLD_SECONDS = 10
+
+# Minimum time auto listen stays on a frequency before it will follow a new
+# detection. Without it a busy band has the listener hopping mid word.
+AUTO_LISTEN_HANG_S = 3.0
+
+# Span swept while parked on one frequency, as distances below and above it. Six
+# megahertz in all is the widest span that still fits a single tuner dwell at
+# 8 MS/s, so the parked frequency is revisited every few milliseconds with
+# nothing else in the rotation.
+#
+# The span is deliberately lopsided. Centred, the parked frequency would sit
+# exactly on the tuner centre, which is where the HackRF's DC spike is and where
+# the estimator masks it out. The one signal being watched would be the one
+# signal erased. Offsetting puts it a megahertz and a half clear of the centre.
+PARK_BELOW_HZ = 1_500_000
+PARK_ABOVE_HZ = 4_500_000
+
+# Top of the parked signal meter, in dB above the noise floor.
+PARK_METER_MAX_DB = 60
 
 # How long a health warning stays up after the condition that raised it was last
 # seen. Overload and sample loss arrive in bursts, and a warning that clears
@@ -196,6 +216,12 @@ QLabel#alert { color: #c8964a; }
 QLabel#health_ok { color: #4ec9b0; font-weight: 600; }
 QLabel#health_warn { color: #e0a84a; font-weight: 600; }
 QLabel#health_bad { color: #e05c5c; font-weight: 600; }
+QProgressBar {
+    background: #0f1216; border: 1px solid #282d36; border-radius: 2px;
+    text-align: center; color: #e6ebf2; max-height: 16px;
+}
+QProgressBar::chunk { background: #3d7d99; }
+QFrame#park_strip { background: #14171d; border: 1px solid #3d7d99; border-radius: 2px; }
 QPushButton:checked { background: #1d3d52; border-color: #3d7d99; color: #e6ebf2; }
 QToolTip {
     background: #14171d; color: #c3c9d4;
@@ -377,6 +403,48 @@ class MarkerDialog(QDialog):
         return self.label_edit.text().strip(), self.notes_edit.toPlainText().strip()
 
 
+class CompareDialog(QDialog):
+    """Shows what is new, gone, and unchanged between two sessions."""
+
+    def __init__(self, title: str, delta: Dict, baseline: List[Dict],
+                 parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 520)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(8)
+
+        summary = QLabel("{0} new   {1} not heard   {2} unchanged".format(
+            len(delta["new"]), len(delta["gone"]), len(delta["common"])))
+        summary.setObjectName("readout")
+        layout.addWidget(summary)
+
+        rows = [("NEW", r, r["hits"], None) for r in delta["new"]]
+        rows += [("NOT HEARD", r, None, r["hits"]) for r in delta["gone"]]
+        for record in delta["common"]:
+            then = next((b["hits"] for b in baseline if report.same_emitter(record, b)), None)
+            rows.append(("", record, record["hits"], then))
+
+        table = QTableWidget(len(rows), 5)
+        table.setHorizontalHeaderLabels(["Status", "Freq MHz", "Channel", "Hits now", "Hits then"])
+        table.setAlternatingRowColors(True)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for row, (status, record, now, then) in enumerate(rows):
+            cells = [status, "{0:.4f}".format(record["center_hz"] / 1e6), record["channel"],
+                     "" if now is None else str(now), "" if then is None else str(then)]
+            for column, text in enumerate(cells):
+                table.setItem(row, column, QTableWidgetItem(text))
+        layout.addWidget(table)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class MainWindow(QMainWindow):
     """Application window. Owns the sweep engine, worker thread, and store."""
 
@@ -414,6 +482,17 @@ class MainWindow(QMainWindow):
         # Activity tab shows, in place of a row per key-up.
         self._activity: List[Dict] = []
         self._activity_dirty = False
+
+        # Watched and ignored frequencies, the baseline being compared against,
+        # and the parked state when the sweep is held on one frequency.
+        self._flags: List[Dict] = store.list_flags()
+        self._baseline: Optional[List[Dict]] = None
+        self._park: Optional[Dict] = None
+        self._last_metrics = None
+        self.gps = gps_link.GpsLink()
+        # What auto listen last followed, and when.
+        self._auto_event_id = None
+        self._auto_tuned_at = 0.0
 
         # Health tracking for the status bar. Counters are cumulative, so a
         # warning is raised on a rise since the last look and held briefly.
@@ -493,6 +572,31 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.pause_button)
         layout.addLayout(top_row)
 
+        # Shown only while parked. A level meter for one frequency, which is
+        # what turns the analyzer into something to walk toward an emitter with.
+        self.park_strip = QFrame()
+        self.park_strip.setObjectName("park_strip")
+        park_row = QHBoxLayout(self.park_strip)
+        park_row.setContentsMargins(8, 4, 8, 4)
+        park_row.setSpacing(8)
+        self.park_label = QLabel()
+        self.park_label.setObjectName("readout")
+        self.park_label.setFont(self._mono)
+        self.park_meter = QProgressBar()
+        self.park_meter.setRange(0, PARK_METER_MAX_DB)
+        self.park_meter.setFormat("%v dB over floor")
+        self.park_peak = QLabel()
+        self.park_peak.setObjectName("value")
+        self.park_peak.setFont(self._mono)
+        resume_button = QPushButton("Resume sweep")
+        resume_button.clicked.connect(self._resume_sweep)
+        park_row.addWidget(self.park_label)
+        park_row.addWidget(self.park_meter, 1)
+        park_row.addWidget(self.park_peak)
+        park_row.addWidget(resume_button)
+        self.park_strip.hide()
+        layout.addWidget(self.park_strip)
+
         self.display = SpectrumDisplay()
         self.display.hover_changed.connect(self._on_hover)
         self.display.marker_requested.connect(self._on_marker_requested)
@@ -507,6 +611,10 @@ class MainWindow(QMainWindow):
         self.stats_label.setObjectName("value")
         self.health_label = QLabel("OK")
         self.health_label.setObjectName("health_ok")
+        # The last watched frequency to go active, and when.
+        self.watch_label = QLabel()
+        self.watch_label.setObjectName("health_warn")
+        self.statusBar().addPermanentWidget(self.watch_label)
         self.statusBar().addPermanentWidget(self.stats_label)
         self.statusBar().addPermanentWidget(self.health_label)
         self._build_dock()
@@ -598,6 +706,13 @@ class MainWindow(QMainWindow):
         self.listener_status.setWordWrap(True)
         layout.addWidget(self.listener_status)
 
+        self.auto_listen_check = QCheckBox("Auto listen")
+        self.auto_listen_check.setToolTip(
+            "Tune the listener to each new detection as it appears. It stays on a "
+            "frequency while that transmission lasts, ignored frequencies are "
+            "skipped, and a watched frequency always takes over.")
+        layout.addWidget(self.auto_listen_check)
+
         self._refresh_listener_ports()
         return box
 
@@ -659,22 +774,29 @@ class MainWindow(QMainWindow):
         self.listener_status.setToolTip(
             "{0}\nport {1}\n{2}".format(state.firmware, state.port, state.message or ""))
 
-    def _listen_to(self, frequency_hz: float, label: str = "") -> None:
+    def _listen_to(self, frequency_hz: float, label: str = "", quiet: bool = False) -> None:
         """Hand a frequency to the listening receiver.
 
         The value passed is the true frequency. The sweeper's own oscillator error
         was removed before the marker existed, and the listener's error is its own
         and is corrected by its Freq Correct setting on the device.
         """
+        # Quiet is for auto listen, which must never raise a dialog. A box that
+        # appears on its own while the operator is working is worse than a
+        # missed tune.
         if not self.listener.connected:
-            QMessageBox.information(
-                self, "Listener",
-                "Connect the listener first, under Config, Listener.")
+            if not quiet:
+                QMessageBox.information(
+                    self, "Listener",
+                    "Connect the listener first, under Config, Listener.")
             return
         try:
             tuned = self.listener.set_frequency(frequency_hz)
         except portapack_link.PortaPackError as exc:
-            QMessageBox.warning(self, "Listener", str(exc))
+            if quiet:
+                self.statusBar().showMessage("listener: {0}".format(exc), 5000)
+            else:
+                QMessageBox.warning(self, "Listener", str(exc))
             self._show_listener_state(self.listener.state)
             return
         expected = ""
@@ -1026,9 +1148,26 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        self.activity_table = QTableWidget(0, 6)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
+        self.baseline_label = QLabel("no baseline")
+        self.baseline_label.setObjectName("value")
+        self.baseline_label.setToolTip(
+            "Choose a baseline under Session, Sessions. Frequencies absent from it "
+            "are then marked NEW.")
+        self.new_only_check = QCheckBox("New only")
+        self.new_only_check.setToolTip("Show only frequencies absent from the baseline.")
+        self.new_only_check.toggled.connect(lambda _on: self._refresh_activity())
+        self.show_ignored_check = QCheckBox("Show ignored")
+        self.show_ignored_check.toggled.connect(lambda _on: self._refresh_activity())
+        filter_row.addWidget(self.baseline_label, 1)
+        filter_row.addWidget(self.new_only_check)
+        filter_row.addWidget(self.show_ignored_check)
+        layout.addLayout(filter_row)
+
+        self.activity_table = QTableWidget(0, 7)
         self.activity_table.setHorizontalHeaderLabels(
-            ["Freq MHz", "Channel", "Hits", "Air s", "Last", "SNR"]
+            ["", "Freq MHz", "Channel", "Hits", "Air s", "Last", "SNR"]
         )
         self.activity_table.setAlternatingRowColors(True)
         self.activity_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1043,7 +1182,7 @@ class MainWindow(QMainWindow):
         self.activity_table.setSortingEnabled(True)
         # Most recently heard first, which on arrival at a site is the question
         # being asked. Click a header to rank by hits or airtime instead.
-        self.activity_table.sortByColumn(4, Qt.DescendingOrder)
+        self.activity_table.sortByColumn(5, Qt.DescendingOrder)
         self.activity_table.setToolTip(
             "One row per frequency. Highlighted rows are transmitting now. "
             "Double click a row to save it as a marker.")
@@ -1065,7 +1204,108 @@ class MainWindow(QMainWindow):
         row.addWidget(mark_button)
         row.addWidget(delete_button)
         layout.addLayout(row)
+
+        flag_row = QHBoxLayout()
+        flag_row.setSpacing(6)
+        watch_button = QPushButton("Watch")
+        watch_button.setToolTip(
+            "Alert whenever the selected frequency goes active. Press again to stop "
+            "watching. The list is kept across sessions.")
+        watch_button.clicked.connect(lambda: self._toggle_flag("watch"))
+        ignore_button = QPushButton("Ignore")
+        ignore_button.setToolTip(
+            "Hide the selected frequency from this table and from auto listen. It "
+            "is still recorded. Tick Show ignored to bring it back, then press "
+            "Ignore again.")
+        ignore_button.clicked.connect(lambda: self._toggle_flag("ignore"))
+        park_button = QPushButton("Park")
+        park_button.setToolTip(
+            "Stop sweeping the plan and stay on the selected frequency, for short "
+            "bursts and for a live level meter.")
+        park_button.clicked.connect(self._park_selected_activity)
+        flag_row.addWidget(watch_button)
+        flag_row.addWidget(ignore_button)
+        flag_row.addWidget(park_button)
+        layout.addLayout(flag_row)
         return page
+
+    def _status_of(self, record: Dict) -> str:
+        """watch, ignore, new, or empty, for one activity record."""
+        flag = report.flag_for(record, self._flags)
+        if flag is not None:
+            return flag["kind"]
+        if self._baseline is not None and not any(
+                report.same_emitter(record, known) for known in self._baseline):
+            return "new"
+        return ""
+
+    def _toggle_flag(self, kind: str) -> None:
+        """Put the selected frequency on the watch or ignore list, or take it off."""
+        record = self._selected_activity()
+        if not record:
+            return
+        existing = report.flag_for(record, self._flags)
+        if existing is not None:
+            self.store.clear_flag(existing["id"])
+        if existing is None or existing["kind"] != kind:
+            self.store.set_flag(kind, record["center_hz"], record["channel"])
+        self._flags = self.store.list_flags()
+        self._refresh_activity()
+
+    def _park_selected_activity(self) -> None:
+        record = self._selected_activity()
+        if record:
+            self._park_on(record["center_hz"], record["channel"])
+
+    def _park_on(self, hz: float, label: str = "") -> None:
+        """Hold the sweep on one frequency.
+
+        A plan of one dwell centred on the frequency replaces the band plan, so
+        the frequency is revisited every few milliseconds rather than once per
+        rotation. The plan being left is kept and comes back on resume.
+        """
+        saved = self._park["saved"] if self._park else (
+            list(self._segments), self._last_metrics)
+        low = max(band_plan.HACKRF_MIN_HZ, int(hz) - PARK_BELOW_HZ)
+        high = min(band_plan.HACKRF_MAX_HZ, int(hz) + PARK_ABOVE_HZ)
+        # The band keeps its name so antenna notes and channel names still apply.
+        name = next((band.name for band in self._bands
+                     if band.start_hz <= hz <= band.stop_hz), "Parked")
+        segments = band_plan.plan_segments([band_plan.Band(name, low, high)])
+        metrics = band_plan.sweep_metrics(segments)
+
+        self._park = {"hz": float(hz), "saved": saved, "peak": 0.0}
+        self._install_plan(segments, metrics)
+        self.park_label.setText("PARKED  {0:.4f} MHz  {1}   revisit {2:.0f} ms".format(
+            hz / 1e6, label or "", metrics.revisit_ms))
+        self.park_strip.show()
+
+    def _resume_sweep(self) -> None:
+        """Leave park and return to the plan that was being swept."""
+        if self._park is None:
+            return
+        segments, metrics = self._park["saved"]
+        self._leave_park()
+        self._install_plan(segments, metrics)
+
+    def _leave_park(self) -> None:
+        self._park = None
+        self.park_strip.hide()
+
+    def _update_park_meter(self) -> None:
+        """Level of the parked frequency over the noise floor, and its peak."""
+        composite = self.display.composite
+        col = composite.hz_to_col(self._park["hz"]) if composite else None
+        if col is None:
+            return
+        # A few columns either side, so a kilohertz of drift or modulation does
+        # not move the signal off the one column being read.
+        low, high = max(0, int(col) - 3), int(col) + 4
+        level = float(np.max(composite.current[low:high]))
+        over = max(0.0, level - float(np.median(composite.floor[low:high])))
+        self._park["peak"] = max(self._park["peak"], over)
+        self.park_meter.setValue(int(min(PARK_METER_MAX_DB, over)))
+        self.park_peak.setText("{0:.0f} dBFS   peak {1:.0f} dB".format(level, self._park["peak"]))
 
     def _delete_selected_activity(self) -> None:
         """Remove one activity row and the detections it was built from.
@@ -1133,10 +1373,25 @@ class MainWindow(QMainWindow):
         # reorders after every cell and the remaining cells of that row land on
         # whichever row has taken its place.
         table.setSortingEnabled(False)
-        table.setRowCount(len(self._activity))
+        new_only = self.new_only_check.isChecked()
+        show_ignored = self.show_ignored_check.isChecked()
+        shown = []
+        for index, record in enumerate(self._activity):
+            status = self._status_of(record)
+            if status == "ignore" and not show_ignored:
+                continue
+            if new_only and status != "new":
+                continue
+            shown.append((index, record, status))
+
+        table.setRowCount(len(shown))
         live = QBrush(QColor("#4ec9b0"))
-        for row, record in enumerate(self._activity):
+        marks = {"new": ("NEW", "#e0a84a"), "watch": ("WATCH", "#e05c5c"),
+                 "ignore": ("IGN", "#6b7382"), "": ("", None)}
+        for row, (index, record, status) in enumerate(shown):
+            text, colour = marks[status]
             cells = [
+                SortItem(text, {"watch": 0, "new": 1, "": 2, "ignore": 3}[status]),
                 SortItem("{0:.4f}".format(record["center_hz"] / 1e6), record["center_hz"]),
                 QTableWidgetItem(record["channel"]),
                 SortItem(str(record["hits"]), record["hits"]),
@@ -1144,7 +1399,7 @@ class MainWindow(QMainWindow):
                 SortItem(local_clock(record["last_seen"]), record["last_seen"]),
                 SortItem("{0:.0f}".format(record["best_snr_db"]), record["best_snr_db"]),
             ]
-            cells[0].setData(Qt.UserRole, row)
+            cells[0].setData(Qt.UserRole, index)
             for column, item in enumerate(cells):
                 item.setToolTip("{0}   {1:.1f} kHz wide   first heard {2}".format(
                     record["band_name"], record["occupied_bw_hz"] / 1e3,
@@ -1152,6 +1407,8 @@ class MainWindow(QMainWindow):
                 if record["active"]:
                     item.setForeground(live)
                 table.setItem(row, column, item)
+            if colour:
+                cells[0].setForeground(QBrush(QColor(colour)))
         table.setSortingEnabled(True)
 
         if selected is not None:
@@ -1200,13 +1457,22 @@ class MainWindow(QMainWindow):
             "Record {0:.0f} seconds of raw IQ from the sweep segment containing the "
             "selected marker, beside the session database.".format(CLIP_SECONDS))
         clip_button.clicked.connect(self._record_clip)
+        park_button = QPushButton("Park")
+        park_button.setToolTip("Stop sweeping the plan and stay on the selected marker.")
+        park_button.clicked.connect(self._park_selected_marker)
         delete_button = QPushButton("Delete")
         delete_button.clicked.connect(self._delete_marker)
         row.addWidget(edit_button)
         row.addWidget(clip_button)
+        row.addWidget(park_button)
         row.addWidget(delete_button)
         layout.addLayout(row)
         return page
+
+    def _park_selected_marker(self) -> None:
+        marker = self._selected_marker()
+        if marker is not None:
+            self._park_on(marker["center_hz"], marker["label"])
 
     def _selected_marker(self) -> Optional[Dict]:
         row = self.markers_table.currentRow()
@@ -1303,15 +1569,48 @@ class MainWindow(QMainWindow):
             "Continue an earlier session. Its markers and activity come back and "
             "new records are added to it.")
         resume_button.clicked.connect(self._resume_selected_session)
+        baseline_button = QPushButton("Use as baseline")
+        baseline_button.setToolTip(
+            "Treat the selected session as normal for this site. Frequencies it "
+            "did not hear are marked NEW on the Activity tab. Select the current "
+            "session to clear the baseline.")
+        baseline_button.clicked.connect(self._set_baseline)
+        compare_button = QPushButton("Compare")
+        compare_button.setToolTip(
+            "List what this session heard that the selected one did not, and what "
+            "the selected one heard that this one has not.")
+        compare_button.clicked.connect(self._compare_selected_session)
         earlier_layout.addWidget(self.session_combo)
         earlier_layout.addWidget(resume_button)
+        pair = QHBoxLayout()
+        pair.setSpacing(6)
+        pair.addWidget(baseline_button)
+        pair.addWidget(compare_button)
+        earlier_layout.addLayout(pair)
         layout.addWidget(earlier)
+
+        position = QGroupBox("GPS")
+        position_layout = QVBoxLayout(position)
+        position_layout.setSpacing(6)
+        self.gps_check = QCheckBox("Use gpsd")
+        self.gps_check.setToolTip(
+            "Stamp every detection and marker with the position from a gpsd running "
+            "on this host. Map exports then place each frequency where it was "
+            "heard strongest.")
+        self.gps_check.toggled.connect(self._apply_gps)
+        self.gps_status = QLabel("off")
+        self.gps_status.setObjectName("readout")
+        self.gps_status.setFont(self._mono)
+        position_layout.addWidget(self.gps_check)
+        position_layout.addWidget(self.gps_status)
+        layout.addWidget(position)
 
         export = QGroupBox("Export")
         export_layout = QVBoxLayout(export)
         export_layout.setSpacing(6)
         for caption, kind in (("Report", "report"), ("Markers CSV", "markers"),
-                              ("Activity CSV", "activity")):
+                              ("Activity CSV", "activity"), ("Map KML", "kml"),
+                              ("Map GeoJSON", "geojson")):
             button = QPushButton(caption)
             button.clicked.connect(lambda _checked=False, k=kind: self._export(k))
             export_layout.addWidget(button)
@@ -1337,9 +1636,46 @@ class MainWindow(QMainWindow):
                     "   current" if entry["id"] == self.store.session_id else ""),
                 entry["id"])
 
+        self._baseline = None
+        self.baseline_label.setText("no baseline")
+        baseline = self.store.get_session(session.get("baseline_id")) if session.get(
+            "baseline_id") else {}
+        if baseline:
+            self._baseline = report.summarize(self.store.list_events(baseline["id"]))
+            self.baseline_label.setText("baseline  {0}".format(baseline["name"]))
+
         self._activity = report.summarize(self.store.list_events())
         self._refresh_activity()
         self._refresh_markers()
+
+    def _set_baseline(self) -> None:
+        """Compare this session against the selected one from here on."""
+        session_id = self.session_combo.currentData()
+        if session_id is None:
+            return
+        # Choosing the session against itself is how the baseline is cleared.
+        self.store.update_session(
+            {"baseline_id": None if session_id == self.store.session_id else session_id})
+        self._load_session_view()
+        self.statusBar().showMessage(self.baseline_label.text(), 4000)
+
+    def _compare_selected_session(self) -> None:
+        session_id = self.session_combo.currentData()
+        if session_id is None or session_id == self.store.session_id:
+            QMessageBox.information(self, "Compare", "Select a different session to compare with.")
+            return
+        other = self.store.get_session(session_id)
+        then = report.summarize(self.store.list_events(session_id))
+        CompareDialog(
+            "{0} against {1}".format(self.store.get_session().get("name", ""), other["name"]),
+            report.compare(self._activity, then), then, self).exec()
+
+    def _apply_gps(self, enabled: bool) -> None:
+        if enabled:
+            self.gps.start()
+        else:
+            self.gps.stop()
+        self.gps_status.setText(self.gps.status())
 
     def _save_session_details(self) -> None:
         fields = {key: self.session_fields[key].text().strip()
@@ -1384,11 +1720,12 @@ class MainWindow(QMainWindow):
         """Write the report or one of the CSV exports for the active session."""
         self.store.flush()
         session = self.store.get_session()
-        extension = "html" if kind == "report" else "csv"
+        extension = {"report": "html", "kml": "kml", "geojson": "geojson"}.get(kind, "csv")
         if not path:
             suggested = os.path.join(
                 os.path.dirname(os.path.abspath(self.store.path)),
-                "{0}_{1}.{2}".format(session.get("name", "session"), kind, extension))
+                "{0}_{1}.{2}".format(session.get("name", "session"),
+                                     "map" if kind in ("kml", "geojson") else kind, extension))
             path, _ = QFileDialog.getSaveFileName(
                 self, "Export", suggested, "{0} (*.{1})".format(extension.upper(), extension))
             if not path:
@@ -1398,8 +1735,15 @@ class MainWindow(QMainWindow):
                 report.export_html(self.store, path, image_png=self.display.capture_png())
             elif kind == "markers":
                 report.export_markers_csv(self.store, path)
-            else:
+            elif kind == "activity":
                 report.export_activity_csv(self.store, path)
+            else:
+                writer = report.export_kml if kind == "kml" else report.export_geojson
+                if writer(self.store, path) == 0:
+                    QMessageBox.information(
+                        self, "Export",
+                        "Nothing could be placed on a map. Turn on GPS, or enter a "
+                        "position under Session, Details.")
         except OSError as exc:
             QMessageBox.warning(self, "Export", str(exc))
             return
@@ -1464,6 +1808,9 @@ class MainWindow(QMainWindow):
 
         self.preset_key = key
         preset = band_plan.get_preset(key)
+        # Choosing a plan while parked ends the park without going back to the
+        # plan that was parked from.
+        self._leave_park()
 
         if initial:
             self.region_combo.setCurrentIndex(max(0, self.region_combo.findData(preset.region)))
@@ -1504,6 +1851,7 @@ class MainWindow(QMainWindow):
             return
 
         self.preset_key = "custom"
+        self._leave_park()
         self._bands = []
         self.store.update_session({"preset_key": "custom {0:.3f} to {1:.3f} MHz".format(
             start_hz / 1e6, stop_hz / 1e6)})
@@ -1516,6 +1864,7 @@ class MainWindow(QMainWindow):
         # Their record would otherwise be lost with the detector state.
         self._flush_active()
         self._segments = list(segments)
+        self._last_metrics = metrics
         self._refresh_channel_bands()
         self.engine.set_segments(segments)
         self.display.set_plan(segments)
@@ -1580,8 +1929,9 @@ class MainWindow(QMainWindow):
     def _on_events(self, result: Dict) -> None:
         for event in result["opened"]:
             self._active_events[event["event_id"]] = self._tag(event)
-            report.merge_activity(self._activity, event, closed=False, count_hit=True)
+            record = report.merge_activity(self._activity, event, closed=False, count_hit=True)
             self._activity_dirty = True
+            self._react_to_opened(event, self._status_of(record))
         for event in result["closed"]:
             if self._active_events.pop(event["event_id"], None) is None:
                 # Opened before the last flush and already written out by it.
@@ -1602,8 +1952,36 @@ class MainWindow(QMainWindow):
                     del self._held_events[oldest]
                 self._update_held_label()
 
+    def _react_to_opened(self, event: Dict, status: str) -> None:
+        """Raise the watch alert and drive auto listen for a new transmission."""
+        hz = float(event.get("center_mean_hz") or event["center_hz"])
+        name = event.get("channel") or "{0:.4f} MHz".format(hz / 1e6)
+        if status == "watch":
+            QApplication.beep()
+            self.watch_label.setText("WATCH  {0}  active {1}   ".format(
+                name, local_clock(time.time())))
+
+        if status == "ignore" or not self.auto_listen_check.isChecked():
+            return
+        if not self.listener.connected:
+            return
+        now = time.time()
+        # Stay with a transmission until it ends and for a short hang time after
+        # tuning. A watched frequency is the one thing allowed to interrupt.
+        busy = (self._auto_event_id in self._active_events
+                or now - self._auto_tuned_at < AUTO_LISTEN_HANG_S)
+        if busy and status != "watch":
+            return
+        self._auto_event_id = event["event_id"]
+        self._auto_tuned_at = now
+        self._listen_to(hz, name, quiet=True)
+
     def _record_closed(self, event: Dict) -> None:
         """Add a finished transmission to the activity table and the database."""
+        # Stamped with where the kit is as the transmission ends.
+        fix = self.gps.fix()
+        if fix and event.get("latitude") is None:
+            event.update(fix)
         report.merge_activity(self._activity, event, closed=True, count_hit=False)
         self._activity_dirty = True
         self.store.save_event(event)
@@ -1693,6 +2071,9 @@ class MainWindow(QMainWindow):
         self._save_marker(self._tag(dict(best)))
 
     def _save_marker(self, event: Dict) -> None:
+        fix = self.gps.fix()
+        if fix and event.get("latitude") is None:
+            event = dict(event, **fix)
         dialog = MarkerDialog(event, self)
         if dialog.exec() != QDialog.Accepted:
             return
@@ -1742,6 +2123,8 @@ class MainWindow(QMainWindow):
         self.display.show_events(
             list(self._held_events.values()) + list(self._active_events.values())
         )
+        if self._park is not None:
+            self._update_park_meter()
 
     def _update_stats(self) -> None:
         """Refresh the health indicator, the counters, and the activity table."""
@@ -1799,6 +2182,16 @@ class MainWindow(QMainWindow):
         if self._activity_dirty:
             self._refresh_activity()
 
+        if self.gps.running:
+            self.gps_status.setText(self.gps.status())
+            # The first fix becomes the session position where none was typed,
+            # so a report is never without one just because nobody filled it in.
+            fix = self.gps.fix()
+            if fix and not self.session_fields["position"].text().strip():
+                self.store.update_session(fix)
+                self.session_fields["position"].setText(
+                    "{0:.5f}, {1:.5f}".format(fix["latitude"], fix["longitude"]))
+
         # Held detections past the hold time are dropped. Zero means keep them
         # until cleared.
         limit = self.hold_seconds_spin.value()
@@ -1829,6 +2222,8 @@ class MainWindow(QMainWindow):
         settings.setValue("detector/threshold", self.threshold_spin.value())
         settings.setValue("detector/confirm", self.open_spin.value())
         settings.setValue("detector/reject", self.reject_check.isChecked())
+        settings.setValue("listener/auto", self.auto_listen_check.isChecked())
+        settings.setValue("gps/enabled", self.gps_check.isChecked())
         settings.sync()
 
     def _restore_detector(self) -> None:
@@ -1848,6 +2243,9 @@ class MainWindow(QMainWindow):
         reject = self._settings.value("detector/reject")
         if reject is not None:
             self.reject_check.setChecked(reject in (True, "true", "True", 1, "1"))
+        for key, check in (("listener/auto", self.auto_listen_check),
+                           ("gps/enabled", self.gps_check)):
+            check.setChecked(self._settings.value(key) in (True, "true", "True", 1, "1"))
 
     def _restore_layout(self) -> None:
         """Reapply saved layout, falling back to defaults on anything unusable.
@@ -1941,6 +2339,7 @@ class MainWindow(QMainWindow):
         self.worker_thread.quit()
         self.worker_thread.wait(3000)
         self.listener.disconnect()
+        self.gps.stop()
         self.engine.stop()
         if self.engine.recorder is not None:
             self.engine.recorder.stop()

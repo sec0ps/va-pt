@@ -100,6 +100,7 @@ def merge_activity(records: List[Dict], event: Dict, closed: bool = True,
             "occupied_bw_hz": float(event.get("occupied_bw_hz") or 0.0),
             "classification": event.get("classification") or "",
             "antenna_note": event.get("antenna_note") or "",
+            "latitude": None, "longitude": None, "fix_snr_db": None,
             "active": False,
         }
         records.append(record)
@@ -120,7 +121,115 @@ def merge_activity(records: List[Dict], event: Dict, closed: bool = True,
                                    float(event.get("occupied_bw_hz") or 0.0))
     if event.get("classification"):
         record["classification"] = event["classification"]
+    # The position kept for a frequency is where it was heard strongest. With one
+    # receiver and no bearing, that is the best single estimate of where the
+    # emitter is, and it is what a walk or drive survey is trying to find.
+    snr = float(event.get("snr_db") or 0.0)
+    if event.get("latitude") is not None and event.get("longitude") is not None:
+        if record["fix_snr_db"] is None or snr > record["fix_snr_db"]:
+            record["latitude"] = float(event["latitude"])
+            record["longitude"] = float(event["longitude"])
+            record["fix_snr_db"] = snr
     return record
+
+
+def same_emitter(first: Dict, second: Dict) -> bool:
+    """Whether two frequency records describe the same emitter.
+
+    By channel name when both have one, otherwise by proximity. Used wherever a
+    record is checked against a list it did not come from, such as a baseline
+    from another session or the watch and ignore lists.
+    """
+    if first.get("channel") and second.get("channel"):
+        return first["channel"] == second["channel"]
+    return abs(float(first["center_hz"]) - float(second["center_hz"])) <= ACTIVITY_MATCH_HZ
+
+
+def compare(current: List[Dict], baseline: List[Dict]) -> Dict[str, List]:
+    """Split activity into what is new, what is gone, and what is unchanged.
+
+    New is heard now and absent from the baseline. Gone is in the baseline and
+    not heard now, which only means something when the current session has run
+    long enough to have heard it.
+    """
+    new = [r for r in current if not any(same_emitter(r, b) for b in baseline)]
+    common = [r for r in current if any(same_emitter(r, b) for b in baseline)]
+    gone = [b for b in baseline if not any(same_emitter(b, r) for r in current)]
+    by_frequency = lambda r: r["center_hz"]
+    return {"new": sorted(new, key=by_frequency), "gone": sorted(gone, key=by_frequency),
+            "common": sorted(common, key=by_frequency)}
+
+
+def flag_for(record: Dict, flags: List[Dict]) -> Optional[Dict]:
+    """The watch or ignore entry covering a frequency record, if any."""
+    for flag in flags:
+        if same_emitter(record, flag):
+            return flag
+    return None
+
+
+def _positioned(store, session_id: Optional[int]) -> List[Dict]:
+    """Activity records that can be placed on a map.
+
+    A record with no fix of its own falls back to the position typed for the
+    session, so a static survey still maps as one site.
+    """
+    session = store.get_session(session_id)
+    placed = []
+    for record in summarize(store.list_events(session_id)):
+        latitude, longitude = record["latitude"], record["longitude"]
+        if latitude is None and session.get("latitude") is not None:
+            latitude, longitude = session["latitude"], session.get("longitude")
+        if latitude is None or longitude is None:
+            continue
+        placed.append(dict(record, latitude=latitude, longitude=longitude))
+    return placed
+
+
+def _map_title(record: Dict) -> str:
+    name = "{0:.4f} MHz".format(record["center_hz"] / 1e6)
+    return "{0}  {1}".format(record["channel"], name) if record["channel"] else name
+
+
+def export_geojson(store, path: str, session_id: Optional[int] = None) -> int:
+    """Write mapped activity as GeoJSON points. Returns the number written."""
+    placed = _positioned(store, session_id)
+    features = [{
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [r["longitude"], r["latitude"]]},
+        "properties": {
+            "name": _map_title(r),
+            "frequency_mhz": round(r["center_hz"] / 1e6, 6),
+            "channel": r["channel"], "band": r["band_name"], "hits": r["hits"],
+            "airtime_s": round(r["airtime_s"], 1), "best_snr_db": round(r["best_snr_db"], 1),
+            "first_seen_utc": utc_iso(r["first_seen"]),
+            "last_seen_utc": utc_iso(r["last_seen"]),
+        },
+    } for r in placed]
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"type": "FeatureCollection", "features": features}, handle, indent=1)
+    return len(placed)
+
+
+def export_kml(store, path: str, session_id: Optional[int] = None) -> int:
+    """Write mapped activity as KML placemarks. Returns the number written."""
+    placed = _positioned(store, session_id)
+    session = store.get_session(session_id)
+    marks = "".join(
+        "<Placemark><name>{name}</name><description>{detail}</description>"
+        "<Point><coordinates>{lon:.6f},{lat:.6f},0</coordinates></Point></Placemark>\n".format(
+            name=html.escape(_map_title(r)),
+            detail=html.escape("{0}, {1} transmissions, {2:.1f} s airtime, best SNR {3:.0f} dB, "
+                               "last heard {4}".format(r["band_name"], r["hits"], r["airtime_s"],
+                                                       r["best_snr_db"], utc_iso(r["last_seen"]))),
+            lon=r["longitude"], lat=r["latitude"])
+        for r in placed)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>{0}</name>\n'
+            '{1}</Document></kml>\n'.format(html.escape(session.get("name", "")), marks))
+    return len(placed)
 
 
 def summarize(events: List[Dict]) -> List[Dict]:
@@ -274,6 +383,24 @@ def export_html(store, path: str, session_id: Optional[int] = None,
           "{0:.1f}".format(m.get("snr_db") or 0.0), m.get("classification") or "",
           utc_iso(m.get("first_seen")), m.get("notes") or ""] for m in markers])
 
+    # Comparison against the baseline session, where one is set.
+    baseline_html = ""
+    baseline = store.get_session(session.get("baseline_id")) if session.get("baseline_id") else {}
+    if baseline:
+        delta = compare(records, summarize(store.list_events(baseline["id"])))
+        rows = lambda items: [["{0:.4f}".format(r["center_hz"] / 1e6), r["channel"],
+                               r["band_name"], r["hits"], "{0:.1f}".format(r["airtime_s"]),
+                               "{0:.1f}".format(r["best_snr_db"])] for r in items]
+        columns = ["Frequency MHz", "Channel", "Band", "Hits", "Airtime s", "Best SNR dB"]
+        baseline_html = (
+            "<h2>Compared with baseline {0}</h2>"
+            "<p class='note'>Baseline started {1} UTC. Hits and airtime under Not heard "
+            "are the baseline's.</p>"
+            "<h3>New, {2}</h3>{3}<h3>Not heard this session, {4}</h3>{5}".format(
+                html.escape(baseline.get("name", "")), utc_iso(baseline.get("started_at")),
+                len(delta["new"]), _table(columns, rows(delta["new"])),
+                len(delta["gone"]), _table(columns, rows(delta["gone"]))))
+
     image = ""
     if image_png:
         image = "<h2>Spectrum at export</h2><img alt='spectrum' src='data:image/png;base64,{0}'>".format(
@@ -288,6 +415,7 @@ body {{ font: 13px/1.45 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
 h1 {{ font-size: 20px; margin: 0 0 4px; }}
 h2 {{ font-size: 14px; margin: 28px 0 8px; text-transform: uppercase;
       letter-spacing: 1px; color: #4a5361; }}
+h3 {{ font-size: 13px; margin: 16px 0 6px; }}
 table {{ border-collapse: collapse; width: 100%; }}
 th, td {{ text-align: left; padding: 5px 9px; border-bottom: 1px solid #dfe3e8;
           vertical-align: top; }}
@@ -304,6 +432,7 @@ img {{ max-width: 100%; border: 1px solid #dfe3e8; }}
 <h2>Activity by frequency</h2>
 <p class="note">{count} frequencies, {hits} transmissions. {level_note}</p>
 {activity}
+{baseline}
 <h2>Markers</h2>{markers}
 {image}
 </body></html>
@@ -312,6 +441,7 @@ img {{ max-width: 100%; border: 1px solid #dfe3e8; }}
         generated=utc_iso(time.time()).replace("T", " ").replace("Z", ""),
         facts=fact_rows, count=len(records), hits=sum(r["hits"] for r in records),
         level_note=html.escape(LEVEL_NOTE), activity=activity, markers=marked, image=image,
+        baseline=baseline_html,
     )
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(document)
