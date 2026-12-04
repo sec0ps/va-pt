@@ -572,8 +572,9 @@ class MainWindow(QMainWindow):
         self.capture_button = QPushButton("Capture")
         self.capture_button.setFixedWidth(72)
         self.capture_button.setToolTip(
-            "Save a picture of the display to the session. Every capture goes into "
-            "the report. Saving a marker takes one automatically.")
+            "Save a picture of the spectrum trace to the session. Every capture goes "
+            "into the next report and is removed from the session once that report "
+            "is written. Saving a marker takes one automatically.")
         self.capture_button.clicked.connect(lambda: self._capture())
 
         top_row.addWidget(self.readout, 1)
@@ -1743,6 +1744,10 @@ class MainWindow(QMainWindow):
         try:
             if kind == "report":
                 report.export_docx(self.store, path, image_png=self.display.capture_png())
+                # The pictures are in the report now, so the copies held with
+                # the session are dropped. Only after the report is on disk.
+                self.store.clear_screenshots()
+                self._load_session_view()
             elif kind == "markers":
                 report.export_markers_csv(self.store, path)
             elif kind == "activity":

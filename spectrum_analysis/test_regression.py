@@ -278,6 +278,16 @@ def test_activity_summary_and_exports():
         store.delete_marker(gate)
         assert [s["caption"] for s in store.list_screenshots()] == ["shift change", "damaged"]
         assert store.list_sessions()[0]["screenshot_count"] == 2
+        # Once a report holds them, the stored copies go and the file shrinks.
+        store.save_screenshot(os.urandom(400_000), "large")
+        # Measured across the database and its write ahead log, since a recent
+        # write may still be in the log.
+        on_disk = lambda: sum(os.path.getsize(store.path + suffix)
+                              for suffix in ("", "-wal") if os.path.exists(store.path + suffix))
+        before = on_disk()
+        assert store.clear_screenshots() == 3 and store.list_screenshots() == []
+        assert on_disk() < before - 300_000
+        assert len(store.list_markers()) == 0 and len(store.list_events()) > 0
         store.close()
 
 

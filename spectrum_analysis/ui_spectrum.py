@@ -722,10 +722,16 @@ class SpectrumDisplay(QWidget):
         self.age_axis.update()
 
     def capture_png(self) -> bytes:
-        """The display as currently drawn, as PNG bytes, for the report."""
+        """The spectrum trace as currently drawn, as PNG bytes, for the report.
+
+        The trace panel alone, without the waterfall. The trace carries the
+        frequency axis, the levels, the detections, and the markers, which is
+        what a report reader needs, and leaving the waterfall out halves the
+        height of every picture.
+        """
         buffer = QBuffer()
         buffer.open(QIODevice.WriteOnly)
-        self.grab().save(buffer, "PNG")
+        self.trace_widget.grab().save(buffer, "PNG")
         return bytes(buffer.data())
 
     def _redraw_persistence(self) -> None:

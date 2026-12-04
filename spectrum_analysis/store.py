@@ -516,10 +516,33 @@ class Store:
                 (int(target),)).fetchall()
         return [dict(row, png=bytes(row["png"])) for row in rows]
 
-    def delete_screenshot(self, screenshot_id: int) -> None:
+    def clear_screenshots(self, session_id: Optional[int] = None) -> int:
+        """Remove every capture held for a session. Returns how many.
+
+        Called once a report has been written, since the pictures are then in
+        the report. The database file is compacted afterwards, because deleting
+        rows alone leaves the file the same size on disk.
+        """
+        target = session_id if session_id is not None else self.session_id
+        if target is None:
+            return 0
         with self._lock:
-            self._conn.execute("DELETE FROM screenshots WHERE id = ?", (int(screenshot_id),))
+            cursor = self._conn.execute(
+                "DELETE FROM screenshots WHERE session_id = ?", (int(target),))
             self._conn.commit()
+            self._pending_events = 0
+            removed = int(cursor.rowcount)
+            if removed:
+                try:
+                    self._conn.execute("VACUUM")
+                    # Under WAL the compacted pages sit in the log until a
+                    # checkpoint, so the file itself does not shrink without one.
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    # Compaction is a saving, not a requirement. The pictures
+                    # are gone either way.
+                    pass
+        return removed
 
     def list_flags(self) -> List[Dict]:
         """Every watched and ignored frequency.
