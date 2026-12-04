@@ -392,7 +392,7 @@ def export_docx(store, path: str, session_id: Optional[int] = None,
     stamp = lambda timestamp: utc_iso(timestamp).replace("T", " ").replace("Z", "")
 
     document.add_heading("RF survey, {0}".format(session.get("name", "")), level=0)
-    document.add_paragraph("Generated {0} UTC. Red Cell Security RF Spectrum Analyzer.".format(
+    document.add_paragraph("Generated {0} UTC by Picket, Red Cell Security.".format(
         utc_iso(time.time()).replace("T", " ").replace("Z", "")))
 
     try:

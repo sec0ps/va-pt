@@ -105,7 +105,12 @@ from sdr_capture import (
 from store import Store
 from ui_main import MainWindow, saved_startup
 
-LOG = logging.getLogger("rfspectrum")
+LOG = logging.getLogger("picket")
+
+# Session database names. The second is what the tool wrote before it was named
+# Picket.
+DEFAULT_DB = "picket.db"
+LEGACY_DB = "spectrum.db"
 
 # Tones injected by the synthetic source, placed on real FRS, GMRS, and MURS
 # channel centers so a detected frequency can be checked against a published
@@ -120,7 +125,8 @@ SYNTHETIC_TONES = (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Red Cell Security RF spectrum analyzer, single HackRF sweep and detect.",
+        description="Picket, Red Cell Security RF monitoring and analysis. Sweeps a band "
+                    "plan on one HackRF, records what transmits, and flags what is new.",
         epilog="On first launch a virtual environment is created beside this "
                "script and Python dependencies are installed into it, from the "
                "wheels directory beside the script when one exists and from the "
@@ -164,7 +170,8 @@ def parse_args() -> argparse.Namespace:
         parser.add_argument("--{0}".format(flag), default=None,
                             help="{0} recorded with the session, default is the last "
                                  "one entered".format(flag))
-    parser.add_argument("--db", default="spectrum.db", help="path to the session database")
+    parser.add_argument("--db", default=None,
+                        help="path to the session database, default picket.db")
     parser.add_argument("--lna", type=int, default=None,
                         help="LNA gain in dB, 0 to 40, default is the last one applied")
     parser.add_argument("--vga", type=int, default=None,
@@ -283,6 +290,16 @@ def main() -> int:
     )
 
     _ensure_ready(auto=not args.no_provision)
+
+    if args.db is None:
+        # A database from before the rename is carried on with rather than
+        # abandoned for an empty new one, which would hide every earlier session
+        # and every baseline built from them.
+        args.db = DEFAULT_DB
+        if not os.path.exists(DEFAULT_DB) and os.path.exists(LEGACY_DB):
+            args.db = LEGACY_DB
+            LOG.info("using the existing %s. Rename it to %s when convenient.",
+                     LEGACY_DB, DEFAULT_DB)
 
     # Operator presets are registered before anything reads the preset table, so
     # they appear in --list-presets and can be named by --preset.

@@ -445,7 +445,7 @@ def provision(user: Optional[str] = None, groups: Tuple[str, ...] = REQUIRED_GRO
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="One time host provisioning for the RF spectrum analyzer.")
+        description="One time host provisioning for Picket.")
     parser.add_argument("--user", default=None,
                         help="account to grant device access, defaults to the "
                              "account that invoked sudo")

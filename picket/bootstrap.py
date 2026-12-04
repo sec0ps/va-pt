@@ -251,7 +251,7 @@ def check_hardware_support(verbose: bool = True) -> bool:
         hint = LIBHACKRF_HINTS.get(sys.platform) or LIBHACKRF_HINTS["linux"]
         print("[bootstrap] libhackrf not found, hardware capture is unavailable")
         print("[bootstrap]   install it with: {0}".format(hint))
-        print("[bootstrap]   the analyzer still runs with --synthetic or --replay")
+        print("[bootstrap]   Picket still runs with --synthetic or --replay")
     return False
 
 

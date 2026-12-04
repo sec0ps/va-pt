@@ -15,7 +15,7 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 | `tools/` | Custom recon, enumeration, exploitation, and utility scripts |
 | `reporting/` | Scan-output parsers and report generators for client deliverables |
 | `wireless/` | Wireless attack framework (scan, deauth/DoS, evil-twin, captive portal, handshake/PMKID, WPA3 downgrade, WEP) and interface management |
-| `spectrum_analysis/` | SDR spectrum capture and analysis (HackRF / PortaPack) |
+| `picket/` | Picket, RF monitoring and analysis (HackRF / PortaPack) |
 | `raspbian/` | Portable/dropbox deployment scripts |
 | `misc/` | Lab support tooling |
 

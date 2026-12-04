@@ -186,7 +186,7 @@ class Store:
     definition. Conversion to local time happens only at display.
     """
 
-    def __init__(self, path: str = "spectrum.db"):
+    def __init__(self, path: str = "picket.db"):
         self.path = path
         directory = os.path.dirname(os.path.abspath(path))
         if directory and not os.path.isdir(directory):

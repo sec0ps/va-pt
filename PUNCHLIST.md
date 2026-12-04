@@ -2,7 +2,7 @@
 
 Work agreed but not yet scheduled. Newest entries at the bottom of each section.
 
-## spectrum_analysis
+## picket
 
 - Headless survey mode. Run with no GUI, write the session database, and
   produce the report on exit, so a kit or dropbox can survey unattended and be

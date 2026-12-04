@@ -135,7 +135,10 @@ HEALTH_HOLD_S = 4.0
 # would put a display preference into a record that is meant to document an
 # engagement, and would carry it to any machine the database was copied to.
 SETTINGS_ORG = "RedCellSecurity"
-SETTINGS_APP = "RFSpectrumAnalyzer"
+SETTINGS_APP = "Picket"
+# The identity used before the tool was named Picket. Read once, to carry an
+# existing layout and operating state across the rename.
+LEGACY_SETTINGS_APP = "RFSpectrumAnalyzer"
 
 # Maximum closed detections retained on the display while hold is enabled. Held
 # detections exist so a transient is still there to be clicked and recorded
@@ -230,6 +233,17 @@ QToolTip {
 """
 
 
+def open_settings() -> QSettings:
+    """The settings store, seeded from the pre-rename one the first time."""
+    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    if not settings.allKeys():
+        legacy = QSettings(SETTINGS_ORG, LEGACY_SETTINGS_APP)
+        for key in legacy.allKeys():
+            settings.setValue(key, legacy.value(key))
+        settings.sync()
+    return settings
+
+
 def saved_startup() -> Dict:
     """Operating state remembered from the last run, for the launcher.
 
@@ -237,7 +251,7 @@ def saved_startup() -> Dict:
     one engagement, so a kit started in Sydney comes back up on the Australian
     plan it was left on instead of the built in default.
     """
-    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    settings = open_settings()
 
     def number(key: str, default: int) -> int:
         try:
@@ -454,7 +468,7 @@ class MainWindow(QMainWindow):
                  gain: Optional[GainProfile] = None,
                  plan_override: Optional[List] = None):
         super().__init__()
-        self.setWindowTitle("Red Cell Security  RF Spectrum Analyzer")
+        self.setWindowTitle("Picket  Red Cell Security")
         self.setStyleSheet(STYLE)
 
         # Sized against the screen actually attached rather than a fixed figure.
@@ -512,7 +526,7 @@ class MainWindow(QMainWindow):
         self.listener = portapack_link.PortaPackLink()
         self._last_hover: Optional[Dict] = None
 
-        self._settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        self._settings = open_settings()
 
         self._mono = QFont("Monospace", 9)
         self._mono.setStyleHint(QFont.TypeWriter)
