@@ -1544,7 +1544,6 @@ def tool_categories():
             "clone_tools": [
                 ("https://github.com/lanmaster53/recon-ng.git", "/vapt/intel/recon-ng", [f"{PIP} -r REQUIREMENTS"]),
                 ("https://github.com/smicallef/spiderfoot.git", "/vapt/intel/spiderfoot", [f"{PIP} -r requirements.txt"]),
-                ("https://github.com/laramies/theHarvester.git", "/vapt/intel/theHarvester", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/nccgroup/scrying.git", "/vapt/intel/scrying", None),
                 ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness", None),
                 ("https://github.com/l4rm4nd/LinkedInDumper.git", "/vapt/intel/LinkedInDumper", [f"{PIP} -r requirements.txt"]),
@@ -1552,7 +1551,7 @@ def tool_categories():
             ],
             "builders": [],
             "update_paths": [
-                "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot", "/vapt/intel/theHarvester",
+                "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot",
                 "/vapt/intel/scrying", "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
                 "/vapt/intel/indicator-intelligence",
             ],

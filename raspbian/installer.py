@@ -421,7 +421,6 @@ def install_toolkit_packages():
     osint_tools = [
         ("https://github.com/lanmaster53/recon-ng.git", "/vapt/intel/recon-ng", ["pip3 install -r REQUIREMENTS"]),
         ("https://github.com/smicallef/spiderfoot.git", "/vapt/intel/spiderfoot", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/laramies/theHarvester.git", "/vapt/intel/theHarvester", ["pip3 install -r requirements.txt"]),
         ("https://github.com/nccgroup/scrying.git", "/vapt/intel/scrying", None),
         ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness", None),
         ("https://github.com/l4rm4nd/LinkedInDumper.git", "/vapt/intel/LinkedInDumper", ["pip install -r requirements.txt"]),
@@ -524,7 +523,7 @@ def update_toolsets():
 
     print("Updating OSINT/Intel Tools")
     osint_tools = [
-        "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot", "/vapt/intel/theHarvester",
+        "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot",
         "/vapt/intel/scrying", "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
         "/vapt/intel/indicator-intelligence"
     ]
