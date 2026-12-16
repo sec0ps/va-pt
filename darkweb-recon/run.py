@@ -3,7 +3,10 @@
 import os
 import sys
 
-_venv_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".venv")
+_venv_base = os.environ.get("VA_PT_VENV") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+    "va-pt", "venvs")
+_venv_dir = os.path.join(_venv_base, "darkweb-recon")
 _venv_python = os.path.join(_venv_dir, "bin", "python")
 if os.path.exists(_venv_python) and os.path.abspath(sys.prefix) != os.path.abspath(_venv_dir):
     os.execv(_venv_python, [_venv_python] + sys.argv)

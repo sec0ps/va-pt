@@ -9,7 +9,11 @@ import sys
 import venv
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-VENV_DIR = os.path.join(ROOT, ".venv")
+VENV_DIR = os.path.join(
+    os.environ.get("VA_PT_VENV") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "va-pt", "venvs"),
+    "darkweb-recon")
 DATA_DIR = os.path.join(ROOT, "data")
 TOR_DATA_DIR = os.path.join(ROOT, "tordata")
 REQUIREMENTS = os.path.join(ROOT, "requirements.txt")
@@ -113,7 +117,8 @@ def make_venv():
     if os.path.isdir(VENV_DIR):
         print("venv already present, reusing")
         return
-    print("creating venv at .venv")
+    print("creating venv at {0}".format(VENV_DIR))
+    os.makedirs(os.path.dirname(VENV_DIR), exist_ok=True)
     venv.create(VENV_DIR, with_pip=True)
 
 

@@ -48,7 +48,12 @@ def _ensure_venv():
         return
 
     script_path = Path(__file__).resolve()
-    venv_dir = script_path.parent / '.venv-quick_recon'
+    # Central, user-owned venv location shared by the va-pt tools, kept out of
+    # the execution directory and the repo tree. Override the base with VA_PT_VENV.
+    _base = os.environ.get('VA_PT_VENV') or os.path.join(
+        os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache'),
+        'va-pt', 'venvs')
+    venv_dir = Path(_base) / 'quick_recon'
     if os.name == 'nt':
         venv_python = venv_dir / 'Scripts' / 'python.exe'
     else:
@@ -61,6 +66,7 @@ def _ensure_venv():
     if not venv_python.exists():
         print(f"[i] Creating virtual environment at {venv_dir}")
         try:
+            venv_dir.parent.mkdir(parents=True, exist_ok=True)
             import venv as _venv
             _venv.EnvBuilder(with_pip=True).create(str(venv_dir))
         except Exception as e:
