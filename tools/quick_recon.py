@@ -134,21 +134,45 @@ class Colors:
     UNDERLINE = '\033[4m'
 
 class ReconAutomation:
-    # Shared secret-detection regexes (used by GitHub scanning and cloud content scanning)
+    # Shared secret-detection regexes (used by GitHub scanning and cloud content scanning).
+    # Detection only; usable-credential assembly is a separate concern.
     SENSITIVE_PATTERNS = {
-        'aws_access_key': r'AKIA[0-9A-Z]{16}',
-        'aws_secret_key': r'aws_secret_access_key.*?["\']([^"\']{40})["\']',
-        'private_key': r'-----BEGIN (RSA|DSA|EC|OPENSSH) PRIVATE KEY-----',
-        'api_key': r'api[_-]?key.*?["\']([a-zA-Z0-9_\-]{20,})["\']',
-        'password': r'password.*?["\']([^"\']{8,})["\']',
-        'database_url': r'(postgresql|mysql|mongodb)://[^\s]+',
-        'jwt_token': r'eyJ[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*',
-        'slack_token': r'xox[baprs]-[0-9]{10,12}-[0-9]{10,12}-[a-zA-Z0-9]{24,32}',
-        'google_api': r'AIza[0-9A-Za-z\\-_]{35}',
-        's3_bucket': r'[a-z0-9.-]+\.s3\.amazonaws\.com',
-        'azure_storage': r'[a-z0-9]+\.blob\.core\.windows\.net',
-        'gcp_bucket': r'[a-z0-9._-]+\.storage\.googleapis\.com'
+        # AWS
+        'aws_access_key': r'(?<![A-Z0-9])(AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA)[0-9A-Z]{16}(?![A-Z0-9])',
+        'aws_secret_key': r'(?i)aws_secret_access_key\s*[=:]\s*["\']?([A-Za-z0-9/+=]{40})["\']?',
+        # Keys and certificates
+        'private_key': r'-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----',
+        # GCP
+        'gcp_service_account': r'"type"\s*:\s*"service_account"',
+        'google_api': r'AIza[0-9A-Za-z\-_]{35}',
+        # Azure
+        'azure_storage_key': r'(?i)AccountKey=([A-Za-z0-9/+]{86,88}==)',
+        'azure_conn_string': r'(?i)DefaultEndpointsProtocol=https?;AccountName=[^;]+;AccountKey=[^;]+',
+        'azure_sas': r'(?i)[?&]sig=[A-Za-z0-9%/+]{20,}[^ \n"\']*',
+        # Tokens
+        'slack_token': r'xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[a-zA-Z0-9]{24,34}',
+        'github_token': r'gh[pousr]_[A-Za-z0-9]{36,}',
+        'jwt_token': r'eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-+/=]*',
+        # Databases with embedded credentials
+        'database_url': r'(?i)(postgresql|postgres|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:@\s/]+:[^@\s/]+@[^\s"\']+',
+        # Generic key/secret assignments
+        'api_key': r'(?i)(?:api[_-]?key|apikey|access[_-]?token)\s*[=:]\s*["\']([A-Za-z0-9_\-]{24,})["\']',
+        'password': r'(?i)(?:secret|client[_-]?secret|passwd|password)\s*[=:]\s*["\']([^"\'\s]{10,})["\']',
     }
+
+    # Types trusted on a pattern hit alone; everything else is false-positive filtered.
+    HIGH_CONFIDENCE_TYPES = {
+        'aws_access_key', 'private_key', 'gcp_service_account', 'azure_storage_key',
+        'azure_conn_string', 'slack_token', 'google_api', 'github_token', 'database_url',
+    }
+
+    PASSWORD_FALSE_POSITIVES = [
+        'password:', 'password =', 'password">', 'your password', 'enter password',
+        'password must', 'password field', 'password input', 'password strength',
+        'password policy', 'password requirements', 'example password',
+        'test password', 'sample password', 'placeholder="password"',
+        'type="password"', 'changeme', '<password>', '{{', '${', 'xxxxx',
+    ]
 
     # Max unknown-type files to pull per bucket when download_unknown_files is enabled
     UNKNOWN_DOWNLOAD_CAP = 10
@@ -6300,82 +6324,46 @@ class ReconAutomation:
 
                     return list(emails)
 
+    @staticmethod
+    def _norm_match(m):
+        """Reduce a regex findall result to the meaningful string. Grouped
+        patterns yield tuples; take the last non-empty group."""
+        if isinstance(m, tuple):
+            return next((x for x in reversed(m) if x), m[0] if m else '')
+        return m
+
+    @staticmethod
+    def _mask_secret(s, keep: int = 4) -> str:
+        """Mask a detected secret for at-rest display, keeping a short tail.
+        The asterisk run is capped so long values stay readable."""
+        s = s or ''
+        if len(s) <= keep:
+            return '*' * len(s)
+        return f"{'*' * min(len(s) - keep, 12)}{s[-keep:]}"
+
     def _is_real_secret(self, secret_type: str, matches: list, content: str) -> bool:
-                """Determine if detected pattern is likely a real secret vs false positive"""
+                """Filter likely-real secrets from false positives. Shared by the
+                GitHub and cloud content scanners."""
+                norm = [self._norm_match(m) for m in matches]
 
-                # These patterns are high-confidence and rarely false positives
-                high_confidence = {'aws_access_key', 'private_key', 'jwt_token', 'slack_token', 'google_api'}
-
-                if secret_type in high_confidence:
+                if secret_type in self.HIGH_CONFIDENCE_TYPES:
                     return True
 
-                # For password patterns, check context to avoid false positives
+                low = content.lower()
                 if secret_type == 'password':
-                    # Common false positives
-                    false_positive_contexts = [
-                        'password:',  # Documentation
-                        'password =',  # Example code
-                        'password">',  # HTML
-                        'your password',  # Instructions
-                        'enter password',  # UI text
-                        'password must',  # Validation rules
-                        'password field',  # Documentation
-                        'password input',  # UI reference
-                        'password strength',  # Validation
-                        'password policy',  # Documentation
-                        'password requirements',  # Documentation
-                        'example password',  # Documentation
-                        'test password',  # Test data
-                        'sample password',  # Example
-                        'placeholder="password"',  # HTML
-                        'type="password"'  # HTML
-                    ]
-
-                    content_lower = content.lower()
-                    # If any false positive context found, likely not a real secret
-                    if any(fp in content_lower for fp in false_positive_contexts):
+                    if any(fp in low for fp in self.PASSWORD_FALSE_POSITIVES):
                         return False
-
-                    # Check if it's in a comment
-                    for match in matches:
-                        # Find the line containing the match
-                        lines = content.split('\n')
-                        for line in lines:
-                            if match in line:
-                                line_stripped = line.strip()
-                                # Skip if it's a comment
-                                if line_stripped.startswith('#') or line_stripped.startswith('//') or line_stripped.startswith('*'):
-                                    return False
-                                # Skip if it's in documentation/markdown
-                                if '```' in content or line.startswith('>'):
-                                    return False
-
-                # For API keys, check if they look valid
-                if secret_type == 'api_key':
-                    # Real API keys are usually longer and more random
-                    for match in matches:
-                        if len(match) < 20:  # Too short to be real
+                if secret_type in ('api_key', 'password'):
+                    for mm in norm:
+                        if len(mm) < 12:
                             return False
-                        # Check for common placeholder patterns
-                        if 'xxx' in match.lower() or 'your_api_key' in match.lower() or 'example' in match.lower():
+                        if any(t in mm.lower() for t in ('xxx', 'your_', 'example', 'changeme', 'placeholder')):
                             return False
-
-                # Database URLs in examples are common
-                if secret_type == 'database_url':
-                    for match in matches:
-                        if 'localhost' in match or '127.0.0.1' in match or 'example' in match:
-                            return False
-
-                # S3 buckets and cloud storage might be documentation
-                if secret_type in {'s3_bucket', 'azure_storage', 'gcp_bucket'}:
-                    # If there are many matches, likely documentation
-                    if len(matches) > 5:
-                        return False
-
                 return True
 
     def _scan_file_for_secrets(self, file_path, source_ref: str) -> list:
-                """Scan a downloaded file's content for secrets using shared patterns. Returns [{type, count}]."""
+                """Scan a downloaded file's content for secrets using shared patterns.
+                Returns [{type, count, samples}] with masked samples."""
                 findings = []
                 try:
                     p = Path(file_path)
@@ -6398,7 +6386,9 @@ class ReconAutomation:
                     except Exception:
                         continue
                     if matches and self._is_real_secret(secret_type, matches, content):
-                        findings.append({'type': secret_type, 'count': len(matches)})
+                        norm = [self._norm_match(m) for m in matches]
+                        findings.append({'type': secret_type, 'count': len(norm),
+                                         'samples': [self._mask_secret(x) for x in norm[:3]]})
 
                 if findings:
                     self.print_warning(f"  Secrets detected in {source_ref}: {', '.join(f['type'] for f in findings)}")
