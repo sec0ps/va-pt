@@ -7202,6 +7202,8 @@ class ReconAutomation:
                 for affix in common_affixes:
                     bucket_candidates.add(f"{company_name}-{affix}")
                     bucket_candidates.add(f"{affix}-{company_name}")
+                    bucket_candidates.add(f"{company_name}{affix}")
+                    bucket_candidates.add(f"{affix}{company_name}")
 
                 # Clean and limit bucket list
                 bucket_candidates = [b.lower().strip() for b in bucket_candidates
@@ -7589,6 +7591,8 @@ class ReconAutomation:
                     bucket_candidates.add(f"{affix}-{company_name}")
                     bucket_candidates.add(f"{company_name}_{affix}")
                     bucket_candidates.add(f"{affix}_{company_name}")
+                    bucket_candidates.add(f"{company_name}{affix}")
+                    bucket_candidates.add(f"{affix}{company_name}")
 
                 # Clean candidates - GCP bucket names: 3-63 chars, lowercase letters, numbers, hyphens, underscores, dots
                 bucket_candidates = [
