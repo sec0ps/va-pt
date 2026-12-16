@@ -5678,6 +5678,28 @@ class ReconAutomation:
             # Return None only if absolutely nothing found
             return tech_info if (tech_info['headers'] or tech_info.get('detected_technologies') or tech_info.get('vpn_appliance') or tech_info['services_by_port']) else None
 
+    def _clean_email(self, raw):
+                """Normalize a harvested address and reject junk. Web and dork
+                sources leak URL-encoded fragments (%22 is a quote, %20 a space),
+                so decode first, strip wrapping punctuation, then require a sane
+                mailbox: a plain local part and a dotted domain. Returns the
+                lowercased address, or None when it is not a real email."""
+                from urllib.parse import unquote
+                if not raw:
+                    return None
+                e = unquote(str(raw)).strip()
+                if e.lower().startswith('mailto:'):
+                    e = e[7:]
+                e = e.strip().strip('"\'<>()[]').strip()
+                if e.count('@') != 1:
+                    return None
+                local, _, domain = e.partition('@')
+                if not re.fullmatch(r'[A-Za-z0-9._+\-]+', local or ''):
+                    return None
+                if not re.fullmatch(r'[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', domain or ''):
+                    return None
+                return e.lower()
+
     def email_harvesting(self):
                 """Harvest email addresses from multiple public sources"""
                 self.print_section("EMAIL ADDRESS HARVESTING")
@@ -5738,29 +5760,31 @@ class ReconAutomation:
                     'cmartorella@edge-security.com',
                 }
 
-                # Filter emails
+                # Filter emails: clean and validate each, keep the target domain,
+                # and carry the source labels onto the cleaned address.
                 filtered_emails = []
+                cleaned_sources = {}
+                target_domain_lower = self.domain.lower()
 
                 for email in emails:
-                    email_lower = email.lower()
-
-                    if email_lower in excluded_addresses:
+                    cleaned = self._clean_email(email)
+                    if not cleaned or cleaned in excluded_addresses:
                         continue
-                    if len(email) > 100:
-                        continue
-                    if email.count('@') != 1:
+                    if len(cleaned) > 100:
                         continue
 
-                    local, domain = email.split('@')
+                    local, domain = cleaned.split('@')
 
                     if len(local) == 32 and all(c in '0123456789abcdef' for c in local):
                         continue
 
-                    domain_lower = domain.lower()
-                    target_domain_lower = self.domain.lower()
-
-                    if domain_lower == target_domain_lower or domain_lower.endswith(f'.{target_domain_lower}'):
-                        filtered_emails.append(email)
+                    if domain == target_domain_lower or domain.endswith(f'.{target_domain_lower}'):
+                        if cleaned not in filtered_emails:
+                            filtered_emails.append(cleaned)
+                        bucket = cleaned_sources.setdefault(cleaned, [])
+                        for s in email_sources.get(email, []):
+                            if s not in bucket:
+                                bucket.append(s)
 
                 # Detect email pattern
                 email_pattern = self._detect_email_pattern(filtered_emails)
@@ -5768,7 +5792,7 @@ class ReconAutomation:
                 # Store results
                 self.results['email_addresses'] = sorted(filtered_emails)
                 self.results['email_pattern'] = email_pattern
-                self.results['email_sources'] = {e: email_sources.get(e, []) for e in filtered_emails}
+                self.results['email_sources'] = {e: cleaned_sources.get(e, []) for e in filtered_emails}
 
                 self.print_success(f"\nTotal unique email addresses found: {len(filtered_emails)}")
 
@@ -5779,7 +5803,7 @@ class ReconAutomation:
                 if filtered_emails:
                     self.print_info(f"\nEmails from target domain ({self.domain}):")
                     for email in sorted(filtered_emails):
-                        sources = email_sources.get(email, [])
+                        sources = cleaned_sources.get(email, [])
                         self.print_info(f"  {email} (from: {', '.join(sources)})")
                 else:
                     self.print_warning(f"No emails found for target domain ({self.domain})")
