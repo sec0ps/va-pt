@@ -5720,6 +5720,19 @@ class ReconAutomation:
                     email_sources[email] = email_sources.get(email, []) + ['pgp_keyserver']
                 self.print_success(f"Found {len(pgp_emails)} emails from PGP servers")
 
+                # Method 5: Passive OSINT sources (subdomains plus incidental emails).
+                # These are the sources theHarvester uniquely aggregated; their real
+                # yield is hosts, which enrich DNS, with occasional emails.
+                self.print_info("Querying passive OSINT sources (certspotter, hackertarget, otx, rapiddns, urlscan)...")
+                passive_emails, passive_hosts = self._query_passive_osint()
+                for email in passive_emails:
+                    emails.add(email)
+                    email_sources[email] = email_sources.get(email, []) + ['passive_osint']
+                self.print_success(f"Found {len(passive_emails)} email(s) from passive OSINT sources")
+                if passive_hosts:
+                    self._merge_passive_hosts(passive_hosts)
+                    self.print_success(f"Passive OSINT surfaced {len(passive_hosts)} host(s), merged into DNS results")
+
                 # Exclusion list
                 excluded_addresses = {
                     'cmartorella@edge-security.com',
@@ -5994,6 +6007,93 @@ class ReconAutomation:
                 'total_analyzed': total,
                 'examples': examples[best_pattern[0]][:5]
             }
+
+    def _query_passive_osint(self) -> tuple:
+                """Pull subdomains and incidental emails from the passive OSINT
+                sources theHarvester used to aggregate: certspotter, hackertarget,
+                otx, rapiddns and urlscan. Fail-soft per source; returns
+                (emails, hosts). Hosts are the real yield and enrich DNS; emails
+                are filtered to the target domain by the caller."""
+                domain = self.domain.lower()
+                emails, hosts = set(), set()
+                email_re = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+                host_re = re.compile(r'(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+' + re.escape(domain),
+                                     re.IGNORECASE)
+
+                def add_host(h):
+                    h = (h or '').strip().lower().lstrip('*.').rstrip('.')
+                    if h == domain or h.endswith('.' + domain):
+                        hosts.add(h)
+
+                # certspotter: CT issuances expanded to dns_names
+                try:
+                    r = self.session.get(
+                        f"https://api.certspotter.com/v1/issuances?domain={domain}"
+                        f"&include_subdomains=true&expand=dns_names", timeout=15)
+                    if r.status_code == 200:
+                        for cert in r.json():
+                            for name in cert.get('dns_names', []):
+                                add_host(name)
+                    elif r.status_code == 429:
+                        self.print_warning("  certspotter rate-limited")
+                except Exception as e:
+                    self.print_warning(f"  certspotter query failed: {e}")
+
+                # hackertarget: host,ip lines
+                try:
+                    r = self.session.get(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=15)
+                    low = r.text.lower() if r.status_code == 200 else ''
+                    if low and 'error' not in low and 'api count' not in low:
+                        for line in r.text.splitlines():
+                            add_host(line.split(',')[0])
+                except Exception as e:
+                    self.print_warning(f"  hackertarget query failed: {e}")
+
+                # otx: passive DNS, then whois for registrant emails
+                try:
+                    r = self.session.get(
+                        f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns", timeout=15)
+                    if r.status_code == 200:
+                        for rec in r.json().get('passive_dns', []):
+                            add_host(str(rec.get('hostname', '')))
+                except Exception as e:
+                    self.print_warning(f"  otx passive_dns query failed: {e}")
+                try:
+                    r = self.session.get(
+                        f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/whois", timeout=15)
+                    if r.status_code == 200:
+                        emails.update(email_re.findall(r.text))
+                except Exception as e:
+                    self.print_warning(f"  otx whois query failed: {e}")
+
+                # rapiddns: subdomain table (HTML)
+                try:
+                    r = self.session.get(f"https://rapiddns.io/subdomain/{domain}?full=1", timeout=20)
+                    if r.status_code == 200:
+                        for h in host_re.findall(r.text):
+                            add_host(h)
+                except Exception as e:
+                    self.print_warning(f"  rapiddns query failed: {e}")
+
+                # urlscan: page domains and incidental emails from indexed scans
+                try:
+                    r = self.session.get(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100", timeout=20)
+                    if r.status_code == 200:
+                        for res in r.json().get('results', []):
+                            add_host(str((res.get('page') or {}).get('domain') or ''))
+                except Exception as e:
+                    self.print_warning(f"  urlscan query failed: {e}")
+
+                return emails, hosts
+
+    def _merge_passive_hosts(self, hosts):
+                """Merge passively discovered hosts into the DNS results as an
+                additive, unresolved set; downstream consumers of 'resolved' are
+                untouched."""
+                dns = self.results.setdefault('dns_enumeration', {})
+                existing = set(dns.get('passive_subdomains', []))
+                existing.update(h for h in hosts if h)
+                dns['passive_subdomains'] = sorted(existing)
 
     def _run_theharvester(self) -> List[str]:
                 """Run theHarvester tool"""
