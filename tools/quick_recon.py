@@ -6028,6 +6028,20 @@ class ReconAutomation:
                         # theHarvester writes to both stdout and stderr, check both
                         output = result.stdout + result.stderr
 
+                        # Detect an environment/interpreter mismatch (e.g. a Python
+                        # floor the system interpreter does not meet, or theHarvester's
+                        # package not importable) and skip cleanly rather than scraping
+                        # a traceback for "emails".
+                        low = output.lower()
+                        if ('requires python' in low or 'from theharvester import' in low
+                                or 'modulenotfounderror' in low
+                                or (result.returncode != 0 and 'importerror' in low)):
+                            self.print_warning("theHarvester could not run in this environment "
+                                               "(interpreter or dependency mismatch). Install it in its own "
+                                               "venv/pipx and point THEHARVESTER_BIN at the binary. Skipping "
+                                               "theHarvester; other email sources still run.")
+                            return []
+
                         if output:
                             # Extract emails from output
                             email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
@@ -6052,71 +6066,36 @@ class ReconAutomation:
                 return list(set(emails))  # Return unique emails
 
     def _locate_theharvester(self) -> Optional[str]:
-                """Locate theHarvester installation using system tools"""
-                # Try standard PATH lookup first
-                for cmd in ['theHarvester.py', 'theHarvester', 'theharvester']:
-                    path = shutil.which(cmd)
-                    if path:
-                        return path
+                """Locate theHarvester, preferring an explicitly configured binary.
 
-                # Check if locate command exists, install if missing
-                if not shutil.which('locate'):
-                    self.print_warning("'locate' command not found. Installing mlocate...")
-                    try:
-                        # Try to install mlocate
-                        install_result = subprocess.run(
-                            ['sudo', 'apt-get', 'install', '-y', 'mlocate'],
-                            capture_output=True,
-                            text=True,
-                            timeout=120
-                        )
-                        if install_result.returncode == 0:
-                            self.print_success("mlocate installed successfully")
-                            # Update the database
-                            self.print_info("Updating mlocate database...")
-                            subprocess.run(['sudo', 'updatedb'], timeout=60)
-                            self.print_success("Database updated")
-                        else:
-                            self.print_error("Failed to install mlocate - falling back to find command")
-                            # Fall back to find only if installation failed
-                            return self._find_theharvester_with_find()
-                    except Exception as e:
-                        self.print_error(f"mlocate installation failed: {e} - falling back to find command")
-                        return self._find_theharvester_with_find()
+                Resolution order: THEHARVESTER_BIN env var, then config
+                'theharvester_path', then the theHarvester console script on PATH,
+                then a couple of conventional dedicated-venv locations. theHarvester
+                carries a hard Python floor and a heavy dependency tree, so it should
+                live in its own environment (pipx or a dedicated venv) and be pointed
+                to here rather than guessed and launched with the system interpreter."""
+                configured = os.environ.get('THEHARVESTER_BIN')
+                if not configured and isinstance(getattr(self, 'config', None), dict):
+                    configured = self.config.get('theharvester_path')
+                if configured and Path(configured).exists():
+                    return configured
 
-                # Try locate command (either was already installed or just installed)
-                try:
-                    output = self.run_command(['locate', 'theHarvester.py'], timeout=10)
-                    if output:
-                        # Get first result that's executable or readable
-                        for line in output.strip().split('\n'):
-                            if line and Path(line).exists():
-                                return line
-                except Exception as e:
-                    self.print_warning(f"locate command failed: {e}")
+                # Console script on PATH self-selects its own interpreter via shebang.
+                for cmd in ('theHarvester', 'theharvester'):
+                    found = shutil.which(cmd)
+                    if found:
+                        return found
 
+                # Conventional locations for a dedicated pipx/venv install.
+                for p in (Path.home() / '.local' / 'bin' / 'theHarvester',
+                          Path('/opt/theHarvester/bin/theHarvester')):
+                    if p.exists():
+                        return str(p)
+
+                self.print_warning("theHarvester not found. Set THEHARVESTER_BIN or 'theharvester_path' in "
+                                   "the config to its binary, or install it in its own environment "
+                                   "(for example: pipx install theHarvester).")
                 return None
-
-    def _find_theharvester_with_find(self) -> Optional[str]:
-            """Use find command to locate theHarvester (slow fallback method)"""
-            self.print_info("Searching for theHarvester with find command (may be slow)...")
-            try:
-                for base_dir in ['/usr', '/opt', str(Path.home())]:
-                    output = self.run_command([
-                        'find', base_dir,
-                        '-name', 'theHarvester.py',
-                        '-type', 'f',
-                        '-readable'
-                    ], timeout=30)
-                    if output:
-                        # Return first valid result
-                        for line in output.strip().split('\n'):
-                            if line and Path(line).exists():
-                                return line
-            except Exception as e:
-                self.print_warning(f"find command failed: {e}")
-
-            return None
 
     def _scrape_emails_from_web(self) -> List[str]:
                     """Crawl company website to discover email addresses with prioritized targeting and early termination"""
