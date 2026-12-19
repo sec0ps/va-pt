@@ -70,14 +70,18 @@ Set `alert_webhook_url` under Settings to post each new finding at or above `ale
 
 ## Install
 
-The tool requires Linux with Python 3.9 or newer and apt for the dependency step.
+The tool requires Linux with Python 3.9 or newer and apt for the system packages.
+
+There is no separate install step to remember. Every entry script (`run.py`, `manage.py`, `search.py` and `engine_probe.py`) checks its runtime before importing anything else. When the venv at `~/.cache/va-pt/venvs/darkweb-recon` (or under `VA_PT_VENV`) is missing, it builds the venv and installs `requirements.txt`, then re-execs itself under the venv interpreter with the same arguments and carries on. A sha256 stamp of `requirements.txt` is kept inside the venv, so a changed requirements file is installed on the next start. An interrupted install leaves no stamp and is retried. `run.py` also checks for the tor binary and venv support and apt-installs them with a sudo prompt when either is missing. Setup messages go to stderr, so `search.py --json` output stays clean on a first run.
+
+The venv is owned by the operator and nothing in this tool needs root. A root process refuses to re-exec into a venv owned by another user, because an interpreter on a user-writable path is a local privilege-escalation surface. `data/` is kept at mode 0700 and the database at 0600 because they hold findings, source session cookies and API keys.
+
+`install.py` still does the full setup in one pass for a new box. It installs the system packages, builds the venv, installs the requirements and creates `data/` and `tordata/`.
 
 ```
 cd va-pt/darkweb-recon
-python install.py
+python3 install.py
 ```
-
-The installer checks for the tor binary and venv support. It apt-installs `tor` and `python3-venv` with a single sudo prompt if either is missing, builds a user-owned venv at `~/.cache/va-pt/venvs/darkweb-recon` (or under `VA_PT_VENV`), installs the Python requirements and creates `data/` and `tordata/`. The entry scripts re-exec themselves into that venv, so they are started with the system `python3`. It refuses to run as root so the venv stays owned by you, and only the apt step elevates. `data/` is kept at mode 0700 and the database at 0600 because they hold findings, source session cookies and API keys.
 
 ## Running
 
