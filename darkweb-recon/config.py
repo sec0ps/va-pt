@@ -16,8 +16,9 @@
 # Purpose: Central configuration for the darkweb recon subsystem. Resolves each
 #          setting with database-override, then environment-variable, then
 #          default precedence, coerces and bounds values including choice
-#          settings, keeps the data directory owner-only, and exposes paths and
-#          the console secret. Settings are grouped live or restart.
+#          settings, keeps the data directory owner-only, and exposes paths,
+#          console TLS mode and the console secret. Settings are grouped live or
+#          restart.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -104,7 +105,17 @@ SETTINGS = [
     {"name": "tor_verbose", "env": "TOR_VERBOSE", "type": "bool",
      "default": True, "group": "restart", "label": "tor verbose logging"},
     {"name": "console_bind", "env": "CONSOLE_BIND", "type": "str",
-     "default": "0.0.0.0:8080", "group": "restart", "label": "console bind address"},
+     "default": "0.0.0.0:8080", "group": "restart",
+     "label": "console bind address (tailscale mode uses only the port)"},
+    {"name": "console_tls", "env": "CONSOLE_TLS", "type": "choice",
+     "options": ["tailscale", "files", "off"], "default": "tailscale", "group": "restart",
+     "label": "console https: tailscale (node cert, tailnet IP only), files, or off (plain http)"},
+    {"name": "tls_cert_file", "env": "TLS_CERT_FILE", "type": "str", "allow_empty": True,
+     "default": "", "group": "restart", "label": "certificate file (files mode)"},
+    {"name": "tls_key_file", "env": "TLS_KEY_FILE", "type": "str", "allow_empty": True,
+     "default": "", "group": "restart", "label": "private key file (files mode)"},
+    {"name": "tailscale_wait", "env": "TAILSCALE_WAIT", "type": "int", "default": 60,
+     "group": "restart", "min": 0, "max": 600, "label": "seconds to wait for tailscale at start"},
 ]
 
 

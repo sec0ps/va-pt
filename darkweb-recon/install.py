@@ -270,7 +270,7 @@ def make_dirs():
 
 SERVICE_TEMPLATE = """[Unit]
 Description=darkweb recon console
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
@@ -306,7 +306,9 @@ def summary():
     print("")
     print("start the console")
     print("    python3 run.py")
-    print("    then open http://localhost:8080")
+    print("    then open https://<this node's MagicDNS name>:8080 from any device on the tailnet")
+    print("    (one-time setup: enable HTTPS certificates for the tailnet in the Tailscale admin")
+    print("    console under DNS, and run: sudo tailscale set --operator=$USER)")
     print("")
     print("run an ephemeral manual search")
     print("    python3 search.py --term \"acme corp\" --engagement acme")

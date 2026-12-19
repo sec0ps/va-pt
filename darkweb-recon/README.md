@@ -92,7 +92,13 @@ python3 manage.py create-admin --username admin
 python3 run.py
 ```
 
-The console listens on `0.0.0.0:8080`. Existing databases upgrade in place on start. Findings from before the scoring layer are scored at startup, and runs interrupted by a restart are marked failed.
+The console serves HTTPS on the node's Tailscale address by default. On start it waits up to `tailscale_wait` seconds for Tailscale to be running, has tailscaled issue the node's Let's Encrypt certificate with `tailscale cert` into `data/tls` (directory 0700, key 0600), and binds only the node's Tailscale IPv4 on the port from `console_bind` (8080 by default). Open it from any device on the tailnet at `https://<node>.<tailnet>.ts.net:8080`. The certificate is checked twice a day and a renewed one is loaded into the running server without a restart. Session cookies are marked Secure and responses carry HSTS. Nothing in tailscaled's configuration is changed.
+
+Two one-time steps are needed on the tailnet and the box. Enable HTTPS certificates for the tailnet in the Tailscale admin console under DNS, with MagicDNS on. Then allow your user to request the certificate with `sudo tailscale set --operator=$USER`. If either is missing, the console refuses to start and prints the exact fix. It never falls back to plain HTTP on another interface.
+
+`console_tls` selects the mode and can be set in the environment (`CONSOLE_TLS`) or on the Settings page. `tailscale` is the default. `files` serves `console_bind` with your own certificate from `tls_cert_file` and `tls_key_file`. `off` restores plain HTTP on `console_bind` for a box without Tailscale. All of these are restart settings.
+
+Existing databases upgrade in place on start. Findings from before the scoring layer are scored at startup, and runs interrupted by a restart are marked failed.
 
 Tor port note. Installing the distro tor package starts a service on 9050 that collides with the managed instance. Free it with `sudo systemctl disable --now tor`, or set `TOR_SOCKS_PORT` and `TOR_CONTROL_PORT` to alternates.
 
@@ -135,7 +141,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now darkweb-recon
 ```
 
-The unit runs as your user, restarts on failure and starts at boot. On stop it signals `run.py`, which tears down the scheduler, the worker pool and Tor. Watch it with `journalctl -u darkweb-recon -f`.
+The unit runs as your user, starts after `tailscaled`, restarts on failure and starts at boot. On stop it signals `run.py`, which tears down the scheduler, the worker pool and Tor. Watch it with `journalctl -u darkweb-recon -f`.
 
 ## Management CLI
 

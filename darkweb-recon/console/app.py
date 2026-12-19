@@ -13,10 +13,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Flask app factory and waitress serve helper for the darkweb recon
-#          console. Registers routes and injects the signed-in user and their
-#          visible workspaces, with open and high-severity counts, into every
-#          page for the sidebar.
+# Purpose: Flask app factory and console server for the darkweb recon subsystem.
+#          Injects the signed-in user and visible workspaces into every page,
+#          serves plain HTTP with waitress or HTTPS with cheroot on a TLS 1.2+
+#          context that reloads renewed certificates live, and sets Secure
+#          session cookies and HSTS under TLS.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -33,13 +34,21 @@
 #
 # =============================================================================
 
-"""Flask app factory and waitress serve helper.
+"""Flask app factory and the console HTTP/HTTPS server.
 
 The context processor gives every page the signed-in user and the workspaces
 they can see (with open/high counts) for the sidebar.
+
+Plain HTTP is served by waitress. HTTPS is served by cheroot with a stdlib
+TLS context (TLS 1.2 minimum) built from the certificate and key on disk;
+``TLSServer.reload()`` loads renewed files into the live context so new
+connections pick up a renewed certificate without a restart. With TLS on, the
+session cookie is marked Secure and responses carry HSTS.
 """
 
 import os
+import ssl
+import logging
 
 from flask import Flask
 
@@ -48,7 +57,10 @@ from console import auth
 from console.routes import ui
 
 
-def create_app(config, worker, scheduler):
+log = logging.getLogger("recon.console")
+
+
+def create_app(config, worker, scheduler, secure=False):
     base = os.path.dirname(__file__)
     app = Flask(
         __name__,
@@ -60,6 +72,15 @@ def create_app(config, worker, scheduler):
     app.config["WORKER"] = worker
     app.config["SCHEDULER"] = scheduler
     app.register_blueprint(ui)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    if secure:
+        app.config["SESSION_COOKIE_SECURE"] = True
+
+        @app.after_request
+        def strict_transport(resp):
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+            return resp
 
     @app.context_processor
     def inject_user():
@@ -75,8 +96,49 @@ def create_app(config, worker, scheduler):
     return app
 
 
+def split_bind(bind):
+    host, _, port = (bind or "").rpartition(":")
+    if not port.isdigit():
+        host, port = bind, ""
+    return host or "0.0.0.0", int(port or "8080")
+
+
 def serve(app, bind):
+    """Plain HTTP with waitress (console_tls off)."""
     from waitress import serve as waitress_serve
 
-    host, _, port = bind.partition(":")
-    waitress_serve(app, host=host or "0.0.0.0", port=int(port or "8080"))
+    host, port = split_bind(bind)
+    waitress_serve(app, host=host, port=port)
+
+
+class TLSServer:
+    """HTTPS with cheroot. Blocks in run() until stop() or a signal."""
+
+    def __init__(self, app, host, port, cert_file, key_file, threads=16):
+        from cheroot import wsgi
+        from cheroot.ssl.builtin import BuiltinSSLAdapter
+
+        self.cert_file = cert_file
+        self.key_file = key_file
+        self.server = wsgi.Server((host, port), app, numthreads=threads,
+                                  server_name="darkweb-recon")
+        adapter = BuiltinSSLAdapter(cert_file, key_file)
+        adapter.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.server.ssl_adapter = adapter
+
+    def reload(self):
+        self.server.ssl_adapter.context.load_cert_chain(self.cert_file, self.key_file)
+        log.info("console certificate reloaded")
+
+    def run(self):
+        try:
+            self.server.start()
+        except (KeyboardInterrupt, SystemExit):
+            self.stop()
+            raise
+
+    def stop(self):
+        try:
+            self.server.stop()
+        except Exception:
+            pass
