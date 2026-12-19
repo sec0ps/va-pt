@@ -14,7 +14,9 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Workspace dashboard. Lists the operator's workspaces with summary tiles and the create-workspace form.
+Purpose: Overview page. Open exposure strip, highest-scoring findings across
+         workspaces, workspace table, severity, category and source breakdowns,
+         and recent runs.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,103 +32,113 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/dashboard.html
 -#}
 {% extends "base.html" %}
-
-{% macro bars(title, items, accent) %}
+{% macro bars(items) %}
 {% set vals = items | map(attribute='value') | list %}
 {% set m = (vals | max) if vals and (vals | max) > 0 else 1 %}
-<div class="card chart">
-<h3>{{ title }}</h3>
-{% if items %}
 {% for it in items %}
 <div class="bar-row">
-<span class="bar-label">{{ it.label }}</span>
-<span class="bar-track"><span class="bar-fill {{ accent }}" style="width: {{ (it.value / m * 100) | round(1) }}%;"></span></span>
-<span class="bar-value">{{ it.value }}</span>
+  <span class="bar-label">{{ it.label }}</span>
+  <span class="bar-track"><span class="bar-fill {{ it.cls or '' }}" style="width: {{ (it.value / m * 100) | round(1) }}%"></span></span>
+  <span class="bar-value">{{ it.value }}</span>
 </div>
-{% endfor %}
 {% else %}
-<p class="hint">no data yet</p>
-{% endif %}
-</div>
+<p class="hint">Nothing yet.</p>
+{% endfor %}
 {% endmacro %}
-
+{% block title %}Overview{% endblock %}
+{% block head %}<meta http-equiv="refresh" content="60">{% endblock %}
 {% block content %}
-<meta http-equiv="refresh" content="30">
-<h1>dashboard</h1>
-
-{% if system %}
-<div class="tiles">
-<div class="tile {{ 'ok' if system.tor == 'ready' else ('bad' if system.tor == 'failed' else 'warn') }}">
-<span class="tile-label">tor</span><span class="tile-value">{{ system.tor }}</span>
-</div>
-<div class="tile {{ 'ok' if system.running_jobs > 0 else '' }}">
-<span class="tile-label">running jobs</span><span class="tile-value">{{ system.running_jobs }}</span>
-</div>
-<div class="tile">
-<span class="tile-label">worker pool</span><span class="tile-value">{{ system.pool_size }}</span>
-</div>
-<div class="tile {{ 'ok' if system.scheduler_running else 'warn' }}">
-<span class="tile-label">scheduler</span><span class="tile-value">{{ 'up' if system.scheduler_running else 'down' }} · {{ system.scheduler_jobs }}</span>
-</div>
-</div>
-{% endif %}
-
-<div class="charts">
-{{ bars('findings by status', finding_bars, 'accent-blue') }}
-{{ bars('findings by source', source_bars, 'accent-green') }}
-{{ bars('jobs per day', job_bars, 'accent-amber') }}
+<div class="page-head">
+  <div>
+    <h1>Overview</h1>
+    <div class="sub">Open exposure across {{ workspaces|length }} workspace{{ '' if workspaces|length == 1 else 's' }}.</div>
+  </div>
+  {% if current_user.role == 'admin' %}
+  <form method="post" action="{{ url_for('ui.create_workspace') }}" class="actions" autocomplete="off">
+    <input name="name" placeholder="workspace name" required>
+    <input name="client" placeholder="client (optional)">
+    <button type="submit" class="btn-primary">New workspace</button>
+  </form>
+  {% endif %}
 </div>
 
-<div class="dash-grid">
-<div class="card panel">
-<h2>workspaces</h2>
-<table>
-<thead><tr><th>name</th><th>client</th><th>created</th></tr></thead>
-<tbody>
-{% for w in workspaces %}
-<tr>
-<td><a href="{{ url_for('ui.workspace_detail', wid=w.id) }}">{{ w.name }}</a></td>
-<td>{{ w.client or '' }}</td>
-<td>{{ w.created_at[:10] }}</td>
-</tr>
-{% else %}
-<tr><td colspan="3">no workspaces</td></tr>
-{% endfor %}
-</tbody>
-</table>
+<div class="strip">
+  <div class="{{ 'bad' if totals.hot else '' }}"><b>{{ totals.hot }}</b><span>critical or high, open</span></div>
+  <div><b>{{ totals.new }}</b><span>awaiting triage</span></div>
+  <div class="good"><b>{{ totals.confirmed }}</b><span>confirmed</span></div>
+  {% if system %}
+  <div class="{{ 'good' if system.tor == 'ready' else ('bad' if system.tor == 'failed' else 'warn') }}"><b>{{ system.tor }}</b><span>Tor</span></div>
+  <div><b>{{ system.running_jobs }}</b><span>running now, pool {{ system.pool_size }}</span></div>
+  <div class="{{ '' if system.scheduler_running else 'warn' }}"><b>{{ system.scheduler_jobs }}</b><span>schedules {{ 'active' if system.scheduler_running else '(scheduler down)' }}</span></div>
+  <div><b>{{ system.sources_enabled }}</b><span>sources enabled{% if not system.alerts %}, alerts off{% endif %}</span></div>
+  {% endif %}
 </div>
 
-<div class="card panel">
-<h2>recent jobs</h2>
-<table>
-<thead><tr><th>id</th><th>workspace</th><th>status</th><th>trigger</th></tr></thead>
-<tbody>
-{% for j in recent %}
-<tr>
-<td><a href="{{ url_for('ui.job_detail', jid=j.id) }}">{{ j.id }}</a></td>
-<td>{{ j.workspace_name }}</td>
-<td>{{ j.status }}</td>
-<td>{{ j.trigger }}</td>
-</tr>
-{% else %}
-<tr><td colspan="4">none</td></tr>
-{% endfor %}
-</tbody>
-</table>
+<div class="cols-main" style="margin-top:22px">
+<div>
+  <h2 style="margin-top:0">Highest-scoring open findings</h2>
+  <div class="card" style="padding:4px 6px">
+  <table>
+  <tbody>
+  {% for f in top %}
+  <tr class="finding {{ f.severity | sevclass }}">
+    <td style="width:62px"><span class="score {{ f.severity | sevclass }}">{{ f.score }}</span></td>
+    <td>
+      <a class="finding-title" href="{{ url_for('ui.finding_detail', fid=f.id) }}">{{ f.title or '(no title)' }}</a>
+      <div class="finding-url">{{ f.url }}</div>
+    </td>
+    <td class="hide-sm"><span class="tag cat-{{ f.category }}">{{ f.category | catlabel }}</span></td>
+    <td class="hide-sm"><a href="{{ url_for('ui.workspace_detail', wid=f.workspace_id) }}">{{ f.workspace_name }}</a></td>
+  </tr>
+  {% else %}
+  <tr><td class="empty">No scored findings yet. Open a workspace and run a hunt.</td></tr>
+  {% endfor %}
+  </tbody>
+  </table>
+  </div>
+
+  <h2>Workspaces</h2>
+  <div class="card" style="padding:4px 6px">
+  <table>
+  <thead><tr><th>Workspace</th><th>Client</th><th class="num">Terms</th><th class="num">New</th><th class="num">High+</th></tr></thead>
+  <tbody>
+  {% for w in workspaces %}
+  <tr>
+    <td><a href="{{ url_for('ui.workspace_detail', wid=w.id) }}">{{ w.name }}</a></td>
+    <td class="muted">{{ w.client or '' }}</td>
+    <td class="num">{{ w.terms }}</td>
+    <td class="num">{{ w.open.new }}</td>
+    <td class="num {{ 'sev-high' if w.open.hot }}">{{ w.open.hot }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="empty">No workspaces. {% if current_user.role == 'admin' %}Create one above, one per client or engagement.{% else %}Ask an admin to assign you one.{% endif %}</td></tr>
+  {% endfor %}
+  </tbody>
+  </table>
+  </div>
 </div>
 
-{% if current_user.role == 'admin' %}
-<div class="card panel full">
-<h2>new workspace</h2>
-<form method="post" action="{{ url_for('ui.create_workspace') }}" autocomplete="off">
-<label>name<input name="name" autocomplete="off"></label>
-<label>client<input name="client" autocomplete="off"></label>
-<button type="submit">create</button>
-</form>
+<div class="stack">
+  <div class="card"><h3>By severity <small>open</small></h3>{{ bars(severity_bars) }}</div>
+  <div class="card"><h3>By category</h3>{{ bars(category_bars) }}</div>
+  <div class="card"><h3>By source</h3>{{ bars(source_bars) }}</div>
+  <div class="card">
+    <h3>Recent runs</h3>
+    <table>
+    <tbody>
+    {% for j in recent %}
+    <tr>
+      <td><a href="{{ url_for('ui.job_detail', jid=j.id) }}">{{ j.label or j.trigger }}</a><div class="hint">{{ j.workspace_name }}</div></td>
+      <td class="hint" style="text-align:right">{{ j.status }}</td>
+    </tr>
+    {% else %}
+    <tr><td class="hint">No runs yet.</td></tr>
+    {% endfor %}
+    </tbody>
+    </table>
+  </div>
 </div>
-{% endif %}
 </div>
 {% endblock %}

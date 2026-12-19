@@ -1,22 +1,106 @@
-{% extends "base.html" %}
-{% block content %}
-<h1>job {{ job.id }}</h1>
-<p><strong>status</strong> {{ job.status }} &nbsp; <strong>trigger</strong> {{ job.trigger }}</p>
-<p><strong>created</strong> {{ job.created_at[:19] }} &nbsp; <strong>started</strong> {{ (job.started_at or '')[:19] }} &nbsp; <strong>finished</strong> {{ (job.finished_at or '')[:19] }}</p>
-{% if job.error %}<div class="flash error">{{ job.error }}</div>{% endif %}
+{#
+=============================================================================
+VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
+=============================================================================
 
-<h2>stats</h2>
+Author: Keith Pachulski
+Company: Red Cell Security, LLC
+Email: keith@redcellsecurity.org
+Website: www.redcellsecurity.org
+
+Copyright (c) 2026 Keith Pachulski. All rights reserved.
+
+License: This software is licensed under the MIT License.
+         You are free to use, modify, and distribute this software
+         in accordance with the terms of the license.
+
+Purpose: Run page. Live progress for a full run, hunt or single-term run, per-
+         source counts and errors, and the results that run returned, scored.
+
+DISCLAIMER: This software is provided "as-is," without warranty of any kind,
+            express or implied, including but not limited to the warranties
+            of merchantability, fitness for a particular purpose, and non-infringement.
+            In no event shall the authors or copyright holders be liable for any claim,
+            damages, or other liability, whether in an action of contract, tort, or otherwise,
+            arising from, out of, or in connection with the software or the use or other dealings
+            in the software.
+
+NOTICE: This toolkit is intended for authorized security testing only.
+        Users are responsible for ensuring compliance with all applicable laws
+        and regulations. Unauthorized use of these tools may violate local,
+        state, federal, and international laws.
+
+=============================================================================
+-#}
+{% extends "base.html" %}
+{% block title %}Run {{ job.id }}{% endblock %}
+{% block head %}{% if job.status in ('queued', 'running') %}<meta http-equiv="refresh" content="4">{% endif %}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="{{ url_for('ui.workspace_detail', wid=job.workspace_id) }}">{{ ws.name }}</a> / run {{ job.id }}</div>
+    <h1>{{ job.label or (job.trigger ~ ' run') }}</h1>
+    <div class="sub">
+      {% if adhoc %}Querying {% for t in adhoc.terms %}<span class="mono">{{ t.term }}</span> ({{ t.term_type }}){{ ', ' if not loop.last }}{% endfor %}; every enabled watch term still matches the results.
+      {% else %}Every enabled watch term against {{ 'selected' if subset else 'all enabled' }} sources.{% endif %}
+      {% if subset %}Sources: {{ subset | join(', ') }}.{% endif %}
+    </div>
+  </div>
+  <div class="actions"><a class="btn" href="{{ url_for('ui.workspace_detail', wid=job.workspace_id) }}">All findings</a></div>
+</div>
+
+{% set total = stats.get('sources_total', 0) %}
+{% set done = stats.get('sources_done', 0) %}
+<div class="card">
+  <div class="row">
+    <strong>{% if job.status in ('queued', 'running') %}<span class="live-dot"></span>{% endif %}{{ job.status }}</strong>
+    {% if total %}<span class="hint">{{ done }} of {{ total }} sources finished</span>{% endif %}
+    <span class="spacer"></span>
+    <span class="hint num">queued {{ job.created_at | ts }}{% if job.finished_at %}, finished {{ job.finished_at | ts }}{% endif %}</span>
+  </div>
+  {% if job.status in ('queued', 'running') %}<div class="progress"><span style="width: {{ ((done / total * 100) if total else 3) | round(1) }}%"></span></div>{% endif %}
+  {% if job.error %}<div class="flash error" style="margin:10px 0 0">{{ job.error }}</div>{% endif %}
+</div>
+
+<div class="strip" style="margin-top:14px">
+  <div><b>{{ stats.get('hits', 0) }}</b><span>results returned</span></div>
+  <div class="{{ 'good' if stats.get('findings_new') }}"><b>{{ stats.get('findings_new', 0) }}</b><span>new findings</span></div>
+  <div><b>{{ stats.get('matches_added', 0) }}</b><span>content matches</span></div>
+  <div><b>{{ stats.get('bodies_fetched', 0) }}</b><span>pages fetched</span></div>
+  <div class="{{ 'warn' if stats.get('source_errors') }}"><b>{{ stats.get('source_errors', 0) }}</b><span>source errors</span></div>
+</div>
+
+{% if stats.get('per_source') %}
+<p class="hint">{% for name, n in stats.per_source.items() %}{{ name }} {{ n }}{{ ', ' if not loop.last }}{% endfor %}</p>
+{% endif %}
+{% if stats.get('errors') %}
+<details style="margin-top:10px"><summary>{{ stats.errors|length }} source error{{ 's' if stats.errors|length > 1 }}</summary>
+<pre>{% for e in stats.errors %}{{ e }}
+{% endfor %}</pre>
+<p class="hint">An unreachable onion or parser drift shows here. Probe the source from the Sources page to diagnose.</p>
+</details>
+{% endif %}
+
+<h2>Results from this run <small>{{ results|length }}</small></h2>
 <table>
+<thead><tr><th style="width:64px">Score</th><th>Finding</th><th class="hide-sm">Category</th><th class="hide-sm">From</th></tr></thead>
 <tbody>
-{% for k, v in stats.items() %}
-<tr><td>{{ k }}</td><td>{{ v }}</td></tr>
+{% for x in results %}
+<tr class="finding {{ x.severity | sevclass }} {{ x.status }}">
+  <td><span class="score {{ x.severity | sevclass }}">{{ x.score }}<small>{{ x.severity }}</small></span></td>
+  <td>
+    <a class="finding-title" href="{{ url_for('ui.finding_detail', fid=x.id) }}">{{ x.title or '(no title)' }}</a>
+    {% if x.job_new %} <span class="tag status-confirmed">new</span>{% endif %}
+    {% if x.match_count %} <span class="tag">{{ x.match_count }} match{{ 'es' if x.match_count > 1 }}</span>{% endif %}
+    <div class="finding-url">{{ x.url }}</div>
+    {% if x.snippet %}<div class="finding-snip">{{ x.snippet }}</div>{% endif %}
+  </td>
+  <td class="hide-sm"><span class="tag cat-{{ x.category }}">{{ x.category | catlabel }}</span></td>
+  <td class="hide-sm hint">{{ x.job_sources }}</td>
+</tr>
 {% else %}
-<tr><td colspan="2">no stats</td></tr>
+<tr><td colspan="4" class="empty">{% if job.status in ('queued', 'running') %}Waiting on sources. Results appear as each one returns.{% else %}No results. Try the any term type for broader surfacing, or check the errors above.{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>
-
-<p class="row">
-<a href="{{ url_for('ui.workspace_detail', wid=job.workspace_id) }}">back to workspace</a>
-</p>
 {% endblock %}

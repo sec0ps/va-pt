@@ -13,7 +13,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Bounded same-onion crawler and page text extractor for the darkweb recon subsystem. Fetches pages over Tor, strips scripts/styles, extracts visible text and onion links into an inert report, and exposes single-page text extraction used for matching watch terms against result page bodies.
+# Purpose: Bounded same-host crawler and page text extractor for the darkweb
+#          recon subsystem. Fetches pages over Tor with the surfacing source's
+#          session headers, strips scripts and styles, extracts visible text and
+#          links into an inert report, and exposes single-page text extraction
+#          for body matching and the inert HTML snapshot sanitizer.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -29,7 +33,6 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/analyzer.py
 
 """Bounded same-onion crawler that extracts visible text and links for inert review."""
 
@@ -99,11 +102,11 @@ class Analyzer:
     def __init__(self, config):
         self.config = config
 
-    def crawl(self, root_url, fetcher, isolation="default"):
+    def crawl(self, root_url, fetcher, isolation="default", headers=None, direct=False):
         root_url = self._normalize(root_url)
-        root_host = self._onion_host(root_url)
+        root_host = self._onion_host(root_url) or (urlparse(root_url).hostname or "").lower()
         if not root_host:
-            raise FetchError("finding url is not an onion, cannot analyze")
+            raise FetchError("finding url has no host, cannot analyze")
 
         pages = []
         visited = set()
@@ -117,7 +120,7 @@ class Analyzer:
             if url in visited:
                 continue
             visited.add(url)
-            page = self._fetch_page(url, fetcher, isolation, root_host)
+            page = self._fetch_page(url, fetcher, isolation, root_host, headers, direct)
             if page is None:
                 continue
             pages.append(page)
@@ -133,7 +136,7 @@ class Analyzer:
 
         return pages
 
-    def page_text(self, url, fetcher, isolation="default"):
+    def page_text(self, url, fetcher, isolation="default", headers=None, direct=False):
         """Fetch a single page over Tor and return its extracted visible text.
 
         Reuses the crawl's fetch/strip/collapse path but does not follow links,
@@ -142,12 +145,13 @@ class Analyzer:
         """
         target = self._normalize(url)
         root_host = self._onion_host(target) or ""
-        page = self._fetch_page(target, fetcher, isolation, root_host)
+        page = self._fetch_page(target, fetcher, isolation, root_host, headers, direct)
         return page["text"] if page else ""
 
-    def _fetch_page(self, url, fetcher, isolation, root_host):
+    def _fetch_page(self, url, fetcher, isolation, root_host, headers=None, direct=False):
         try:
-            result = fetcher.get_with_retry(url, isolation=isolation)
+            result = fetcher.get_with_retry(url, isolation=isolation, headers=headers,
+                                            direct=direct)
         except FetchError as exc:
             log.warning("analyze fetch failed for %s: %s", url, exc)
             return None
@@ -181,11 +185,12 @@ class Analyzer:
                 continue
             seen.add(full)
             host = self._onion_host(full)
+            full_host = (urlparse(full).hostname or "").lower()
             out.append({
                 "url": full,
                 "anchor": anchor.get_text(" ", strip=True)[:200],
                 "is_onion": host is not None,
-                "is_internal": host is not None and host == root_host,
+                "is_internal": full_host == root_host,
             })
             if len(out) >= self.config.analyze_max_links_per_page:
                 break

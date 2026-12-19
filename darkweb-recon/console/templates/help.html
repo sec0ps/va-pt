@@ -1,59 +1,89 @@
+{#
+=============================================================================
+VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
+=============================================================================
+
+Author: Keith Pachulski
+Company: Red Cell Security, LLC
+Email: keith@redcellsecurity.org
+Website: www.redcellsecurity.org
+
+Copyright (c) 2026 Keith Pachulski. All rights reserved.
+
+License: This software is licensed under the MIT License.
+         You are free to use, modify, and distribute this software
+         in accordance with the terms of the license.
+
+Purpose: Help page. Hunting, continuous watching, scoring, term types, sources
+         including boards and leak sites, exports and alerts.
+
+DISCLAIMER: This software is provided "as-is," without warranty of any kind,
+            express or implied, including but not limited to the warranties
+            of merchantability, fitness for a particular purpose, and non-infringement.
+            In no event shall the authors or copyright holders be liable for any claim,
+            damages, or other liability, whether in an action of contract, tort, or otherwise,
+            arising from, out of, or in connection with the software or the use or other dealings
+            in the software.
+
+NOTICE: This toolkit is intended for authorized security testing only.
+        Users are responsible for ensuring compliance with all applicable laws
+        and regulations. Unauthorized use of these tools may violate local,
+        state, federal, and international laws.
+
+=============================================================================
+-#}
 {% extends "base.html" %}
+{% block title %}Help{% endblock %}
 {% block content %}
-<h1>how to use</h1>
+<div class="page-head"><div><h1>How it works</h1><div class="sub">Hunting, watching, triage, and adding sources.</div></div></div>
 
-<p>A workspace holds watch terms. When you run a search, every enabled term is used two ways. Terms that carry a value are sent to Ahmia as the search query. Then every enabled term, including extract all terms, is run against the titles and snippets Ahmia returns, and anything that matches becomes a finding. Matching today covers the result title and snippet, not the full onion page.</p>
-
+<div class="cols">
 <div class="card">
-<strong>Start here.</strong> You need at least one term with a value to pull pages. A term left blank is an extract all term, it does not run a search on its own, it only pulls data out of pages that your valued terms surface. Add a literal, domain, or email with a value to drive the search, then add blank extractors on top to enrich.
+<h3>Hunt for something specific</h3>
+<p>Type a name, domain, address, handle or BIN into the hunt bar at the top of a workspace and pick its type. The hunt queries every enabled search source, or only the ones you tick, and opens a run page that fills in as each source returns. Every enabled watch term in the workspace is still matched against the results, so the credential and email extractors you already set up catch what the hunt surfaces. Tick "keep as a watch term" to have scheduled runs repeat it.</p>
+<p>To search for yourself, make a personal workspace and seed it with your names, emails, handles and domains.</p>
+</div>
+<div class="card">
+<h3>Watch a client continuously</h3>
+<p>Seed the workspace from a profile on the Watch terms tab. That turns names, domains, emails, staff, handles, IPs and BINs into a full term set. Then add a schedule. Each term can also be run on its own from its row. URL-watch sources, such as leak-site victim lists or board new-thread pages, are crawled on full runs and scheduled runs.</p>
+</div>
 </div>
 
-<h2>term types</h2>
+<h2>Scoring</h2>
+<div class="card">
+<p>Every finding gets a category and a 0 to 100 score. Score comes from what matched (credential pairs and card numbers weigh most, then client emails, then the client's name or domain), where it was found (leak sites and access-broker offers weigh most), and how many sources independently returned it. A match on a blank extract-all term counts half, because "an email on the page" is not evidence about the client. A finding with no content match stays below 20: an engine returned the URL for the query, but nothing yet shows the term is on the page. Analyzing the site fetches more of it, re-matches, and re-scores.</p>
+<p>Bands: critical 80 and up, high 60, medium 40, low 20, info below that. Each finding page lists recommended response steps for its category and match types. The same steps go into the mitigation field of the DefectDojo export.</p>
+</div>
+
+<h2>Term types</h2>
 <table>
-<thead><tr><th>type</th><th>how it matches</th><th>example term</th></tr></thead>
+<thead><tr><th>Type</th><th>How it matches</th><th>Example</th></tr></thead>
 <tbody>
-<tr><td>literal</td><td>exact text, case insensitive, sent as the search query</td><td class="mono">red cell security</td></tr>
-<tr><td>any</td><td>matches any single word of the term on word boundaries, sent to the engines unquoted for broad surfacing</td><td class="mono">red cell security</td></tr>
-<tr><td>domain</td><td>a domain, or blank for every domain found</td><td class="mono">redcellsecurity.org</td></tr>
-<tr><td>email</td><td>an address or address fragment, or blank for every address found</td><td class="mono">ceo@redcellsecurity.org</td></tr>
-<tr><td>ipv4</td><td>an address, or blank for every ipv4 found</td><td class="mono">203.0.113.10</td></tr>
-<tr><td>ipv6</td><td>an address, or blank for every ipv6 found</td><td class="mono">2001:db8::1</td></tr>
-<tr><td>credential</td><td>blank to pull user and password pairs, or a username to filter</td><td class="mono">(blank)</td></tr>
-<tr><td>card</td><td>blank to pull card numbers, or leading digits to filter by BIN</td><td class="mono">(blank)</td></tr>
-<tr><td>btc</td><td>a bitcoin address, or blank for every one found</td><td class="mono">bc1qxy2k...</td></tr>
-<tr><td>eth</td><td>an ethereum address, or blank for every one found</td><td class="mono">0x71C765...</td></tr>
-<tr><td>hash</td><td>an md5 sha1 or sha256, or blank for every one found</td><td class="mono">(blank)</td></tr>
-<tr><td>regex</td><td>a pattern, matched against results only, never sent as a query</td><td class="mono">\+?1?\d{10}</td></tr>
+<tr><td>literal</td><td>exact phrase, case-insensitive; multi-word values are sent to engines quoted</td><td class="mono">red cell security</td></tr>
+<tr><td>any</td><td>any single word of the value on word boundaries; sent unquoted for broad surfacing</td><td class="mono">redcell pachulski</td></tr>
+<tr><td>domain</td><td>that domain, or blank for every domain</td><td class="mono">redcellsecurity.org</td></tr>
+<tr><td>email</td><td>an address or fragment, or blank for every address</td><td class="mono">@redcellsecurity.org</td></tr>
+<tr><td>credential</td><td>user:password pairs; <span class="mono">@domain</span> scopes to that domain's accounts, any other value must appear in the username; blank pulls all</td><td class="mono">@redcellsecurity.org</td></tr>
+<tr><td>card</td><td>Luhn-valid card numbers; a value filters by leading digits (BIN)</td><td class="mono">412345</td></tr>
+<tr><td>ipv4 / ipv6</td><td>an address, or blank for every one</td><td class="mono">203.0.113.10</td></tr>
+<tr><td>btc / eth</td><td>a wallet address, or blank for every one</td><td class="mono">bc1qxy2k...</td></tr>
+<tr><td>hash</td><td>an md5, sha1 or sha256, or blank for every one</td><td class="mono">(blank)</td></tr>
+<tr><td>regex</td><td>a pattern, matched against results only, never sent to a source</td><td class="mono">\+?1?[\s.-]*\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}</td></tr>
 </tbody>
 </table>
+<p class="hint">Credential and card values are masked at rest unless the mask setting is turned off.</p>
 
-<h2>examples</h2>
+<h2>Sources, and how to reach boards</h2>
+<div class="card">
+<p><strong>Onion search engines</strong> (Ahmia, Torch, Excavator, Tor66, onion.live, plus disabled presets for Haystak, OnionLand, TorDex, a Torch mirror and Ahmia's onion service) index pages broadly but rarely crawl forum threads, leak-site victim posts, or anything behind a login. Probe a preset from the Sources page before enabling it.</p>
+<p><strong>ransomware.live</strong> tracks the data-leak sites of several hundred ransomware and extortion groups. A hunt for a client name or domain checks whether that client has been posted as a victim. Set a free PRO API key from my.ransomware.live, which allows business use. Without a key it falls back to the keyless v2 API, which is personal-use only and limited to about one request a minute.</p>
+<p><strong>Template sources</strong> add any onion search engine, or a board's own search, without code. Give the search URL with <span class="mono">{q}</span> where the query goes. For a forum, paste site or market search, set the result target to "site" so links on that host become findings. If the board requires an account, paste your own session cookie. It is stored write-only and never shown again. CSS selectors are optional; the fallback parser handles most engines.</p>
+<p><strong>URL watch</strong> fetches a fixed list of pages every run, such as a leak site's victim index, a board's newest-threads page, a paste feed or a vendor page. It can follow matching links one level deep. Only pages that match a watch term become findings.</p>
+<p>Everything goes over Tor with a separate circuit per workspace and source. The exceptions are sources with Tor turned off (ransomware.live by default) and the alert webhook.</p>
+</div>
 
-<h3>a full name</h3>
-<p>type literal, term <span class="mono">jane doe</span>. Literal is a plain substring, so it also covers a name embedded in longer text.</p>
-
-<h3>a company or brand</h3>
-<p>type literal, term <span class="mono">red cell security</span>.</p>
-
-<h3>a domain</h3>
-<p>type domain, term <span class="mono">redcellsecurity.org</span>. Add a second term, type email with <span class="mono">@redcellsecurity.org</span>, to catch that domain's addresses in the results.</p>
-
-<h3>an email address</h3>
-<p>type email, term <span class="mono">ceo@redcellsecurity.org</span> for one address, or <span class="mono">@redcellsecurity.org</span> for the whole domain. Leave the term blank to harvest every address on the pages your other terms surface.</p>
-
-<h3>a phone number</h3>
-<p>There is no phone type. For a specific number use type literal with the number written the way it appears, for example <span class="mono">+1 214 555 0100</span> or <span class="mono">(214) 555-0100</span>. Because formatting varies, add a type regex term to catch variants in the results, for example</p>
-<pre>\+?1?[\s.-]*\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}</pre>
-<p>Regex only matches pages your valued terms surface, it does not run a search on its own.</p>
-
-<h3>leaked credentials for a target</h3>
-<p>Use a valued term to surface pages, for example domain <span class="mono">redcellsecurity.org</span>, then add a blank credential term to pull user and password pairs out of those pages. Passwords are masked by default.</p>
-
-<h3>crypto or card exposure</h3>
-<p>Add blank btc, eth, or card terms, paired with a valued term so pages get pulled. Card numbers are validated and masked.</p>
-
-<h2>notes</h2>
-<p>Credential and card values are masked where they are stored. They can be unmasked with the CREDENTIAL_MASK setting if you have a reason.</p>
-<p>Matching runs on titles and snippets for now. Deep matching against full onion pages is planned.</p>
-<p>After a run, hits appear in findings with a status of new. Confirm or dismiss each to triage.</p>
+<h2>Exports and alerts</h2>
+<div class="card">
+<p>The Export and manage tab downloads CSV, JSON, or DefectDojo Generic Findings Import JSON. Dismissed findings are left out. Set an alert webhook under Settings to post each new finding at or above the chosen severity to Slack, Teams, or any endpoint that accepts JSON. Each finding alerts once.</p>
+</div>
 {% endblock %}

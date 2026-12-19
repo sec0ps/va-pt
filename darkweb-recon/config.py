@@ -13,7 +13,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Central configuration for the darkweb recon subsystem. Resolves each setting with database-override, then environment-variable, then default precedence, coerces and bounds values, and exposes derived paths, search-engine endpoints, and the console secret. Settings are grouped live (apply to the next job) or restart (require a process restart).
+# Purpose: Central configuration for the darkweb recon subsystem. Resolves each
+#          setting with database-override, then environment-variable, then
+#          default precedence, coerces and bounds values including choice
+#          settings, keeps the data directory owner-only, and exposes paths and
+#          the console secret. Settings are grouped live or restart.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -29,9 +33,14 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/config.py
 
-"""Environment plus database-backed configuration for the darkweb recon service."""
+"""Environment plus database-backed configuration for the darkweb recon service.
+
+Each tunable in SETTINGS resolves database override, then environment variable,
+then default, and is coerced and bounded on every refresh so a bad saved value
+falls back to the default instead of breaking a job. Live settings apply to the
+next job; restart settings take effect when run.py restarts.
+"""
 
 import os
 import secrets
@@ -40,10 +49,6 @@ import sqlite3
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 
 _DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; rv:115.0) Gecko/20100101 Firefox/115.0"
-_TORCH_DEFAULT = "http://rz6wxogwwbqdadlncnp2q26kbgcbbaqnitzueohj73fzmlx3mt467wqd.onion"
-_EXCAVATOR_DEFAULT = "http://2fd6cemt4gmccflhm6imvdfvli3nf7zn6rfrwpsy7uhxrgbypvwf5fad.onion"
-_TOR66_DEFAULT = "https://tor66.org"
-_ONIONLIVE_DEFAULT = "http://search7tdrcvri22rieiwgi5g46qnwsesvnubqav2xakhezv4hjzkkad.onion"
 
 # Settings that can be overridden from the database via the admin settings page.
 # Precedence per value is database override, then environment variable, then default.
@@ -73,6 +78,13 @@ SETTINGS = [
      "default": 25, "group": "live", "min": 1, "max": 1000, "label": "match per term cap"},
     {"name": "credential_mask", "env": "CREDENTIAL_MASK", "type": "bool",
      "default": True, "group": "live", "label": "mask credentials and cards"},
+    {"name": "engine_parallelism", "env": "ENGINE_PARALLELISM", "type": "int",
+     "default": 5, "group": "live", "min": 1, "max": 16, "label": "sources queried in parallel per job"},
+    {"name": "alert_webhook_url", "env": "ALERT_WEBHOOK_URL", "type": "str", "allow_empty": True,
+     "default": "", "group": "live", "label": "alert webhook url (Slack/Teams/generic JSON, blank disables)"},
+    {"name": "alert_min_severity", "env": "ALERT_MIN_SEVERITY", "type": "choice",
+     "options": ["critical", "high", "medium", "low"],
+     "default": "high", "group": "live", "label": "alert on new findings at or above"},
     {"name": "analyze_max_pages", "env": "ANALYZE_MAX_PAGES", "type": "int",
      "default": 15, "group": "live", "min": 1, "max": 200, "label": "analyze max pages"},
     {"name": "analyze_max_links_per_page", "env": "ANALYZE_MAX_LINKS_PER_PAGE", "type": "int",
@@ -117,11 +129,8 @@ class Config:
             "application/json",
             "application/xhtml+xml",
         )
-        self.ahmia_base_url = os.environ.get("AHMIA_BASE_URL", "https://ahmia.fi")
-        self.torch_base_url = os.environ.get("TORCH_BASE_URL", _TORCH_DEFAULT)
-        self.excavator_base_url = os.environ.get("EXCAVATOR_BASE_URL", _EXCAVATOR_DEFAULT)
-        self.tor66_base_url = os.environ.get("TOR66_BASE_URL", _TOR66_DEFAULT)
-        self.onionlive_base_url = os.environ.get("ONIONLIVE_BASE_URL", _ONIONLIVE_DEFAULT)
+        # Source endpoints are owned by each plugin (sources/*.py default_base_url),
+        # overridable per instance from the console or with <NAME>_BASE_URL env vars.
 
         self.data_dir = os.environ.get("DARKWEB_DATA_DIR", os.path.join(_ROOT, "data"))
         self.db_path = os.environ.get("DARKWEB_DB", os.path.join(self.data_dir, "recon.db"))
@@ -159,14 +168,22 @@ class Config:
                 value = _coerce(spec["type"], raw)
             except (ValueError, TypeError):
                 value = spec["default"]
+            if spec["type"] == "choice" and value not in spec["options"]:
+                value = spec["default"]
             setattr(self, name, value)
 
     def refresh(self):
         self._apply_settings()
 
     def ensure_dirs(self):
+        # data/ holds the database (findings, source session cookies and API keys)
+        # and the console secret: owner-only.
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.tor_data_dir, exist_ok=True)
+        try:
+            os.chmod(self.data_dir, 0o700)
+        except OSError:
+            pass
 
     def console_secret(self):
         if self._console_secret_env:
@@ -177,7 +194,7 @@ class Config:
                     value = handle.read().strip()
                     if value:
                         return value
-            os.makedirs(self.data_dir, exist_ok=True)
+            self.ensure_dirs()
             value = secrets.token_hex(32)
             with open(self.secret_path, "w") as handle:
                 handle.write(value)

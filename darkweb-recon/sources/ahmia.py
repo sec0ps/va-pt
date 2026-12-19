@@ -1,22 +1,69 @@
-"""Ahmia search-engine source queried over Tor."""
+# =============================================================================
+# VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
+# =============================================================================
+#
+# Author: Keith Pachulski
+# Company: Red Cell Security, LLC
+# Email: keith@redcellsecurity.org
+# Website: www.redcellsecurity.org
+#
+# Copyright (c) 2026 Keith Pachulski. All rights reserved.
+#
+# License: This software is licensed under the MIT License.
+#          You are free to use, modify, and distribute this software
+#          in accordance with the terms of the license.
+#
+# Purpose: Ahmia search-engine source queried over Tor. Reads the landing page's
+#          search form to carry its per-session hidden fields, submits the term,
+#          and parses li.result nodes, unwrapping redirect wrappers and cite-
+#          rendered onions; degrades to scanning onion anchors on markup drift.
+#
+# DISCLAIMER: This software is provided "as-is," without warranty of any kind,
+#             express or implied, including but not limited to the warranties
+#             of merchantability, fitness for a particular purpose, and non-infringement.
+#             In no event shall the authors or copyright holders be liable for any claim,
+#             damages, or other liability, whether in an action of contract, tort, or otherwise,
+#             arising from, out of, or in connection with the software or the use or other dealings
+#             in the software.
+#
+# NOTICE: This toolkit is intended for authorized security testing only.
+#         Users are responsible for ensuring compliance with all applicable laws
+#         and regulations. Unauthorized use of these tools may violate local,
+#         state, federal, and international laws.
+#
+# =============================================================================
+
+"""Ahmia search-engine source, queried over Tor.
+
+Ahmia guards its search endpoint with a per-session hidden form field, so search()
+reads the landing page first, copies every hidden input from the search form,
+then submits the term through the form's own action and query field. Each
+``li.result`` carries the target onion either in a ``<cite>`` or behind a
+``redirect_url`` wrapper on the anchor; both are unwrapped. If the result markup
+drifts, parsing degrades to scanning onion-bearing anchors.
+"""
+
+from __future__ import annotations
 
 import logging
-from urllib.parse import urlencode, urlparse, parse_qs, unquote
+from urllib.parse import urlencode, urlparse
 
 from bs4 import BeautifulSoup
 
-from sources.base import SearchSource, Hit
+from sources.base import SearchSource, Hit, register, extract_onion, text_of, scan_onion_anchors
 from fetch import FetchError
 
 log = logging.getLogger("recon.ahmia")
 
 
+@register
 class AhmiaSource(SearchSource):
     name = "ahmia"
-    kind = "search"
-
-    def __init__(self, base_url):
-        self.base_url = base_url.rstrip("/")
+    label = "Ahmia"
+    description = "Filtered onion index (clearnet front end, routed through Tor)."
+    default_base_url = "https://ahmia.fi"
+    builtin = True
+    category_hint = ""
 
     def search(self, term, fetcher, isolation="default", limit=50):
         home = fetcher.get_with_retry(self.base_url + "/", isolation=isolation)
@@ -48,59 +95,28 @@ class AhmiaSource(SearchSource):
         return action, fields, query_field
 
     def _resolve(self, action):
-        if action.startswith("http://") or action.startswith("https://"):
+        if action.startswith(("http://", "https://")):
             return action
-        if not action.startswith("/"):
-            action = "/" + action
-        return self.base_url + action
+        return self.base_url + ("" if action.startswith("/") else "/") + action
 
     def _parse(self, html, limit):
         soup = BeautifulSoup(html, "lxml")
-        hits = []
-        results = soup.select("li.result")
-        if not results:
-            log.warning("no li.result nodes found, ahmia markup may have changed")
-        for node in results:
+        hits, seen = [], set()
+        for node in soup.select("li.result"):
+            link = node.find("a", href=True)
+            if link is None:
+                continue
+            onion = extract_onion(link["href"], node)
+            if onion is None or onion in seen:
+                continue
+            seen.add(onion)
+            desc = node.find("p")
+            hits.append(Hit(source=self.name, url=onion, title=text_of(link) or onion,
+                            snippet=text_of(desc)).finalize())
             if len(hits) >= limit:
-                break
-            hit = self._parse_node(node)
-            if hit is not None:
-                hits.append(hit.finalize())
-        return hits
-
-    def _parse_node(self, node):
-        link = node.find("a", href=True)
-        if link is None:
-            return None
-        onion = self._extract_onion(link["href"], node)
-        if onion is None:
-            return None
-        title = link.get_text(strip=True) or onion
-        snippet = ""
-        desc = node.find("p")
-        if desc is not None:
-            snippet = desc.get_text(" ", strip=True)
-        return Hit(source=self.name, url=onion, title=title, snippet=snippet)
-
-    def _extract_onion(self, href, node):
-        cite = node.find("cite")
-        if cite is not None:
-            text = cite.get_text(strip=True)
-            if ".onion" in text:
-                return self._normalize(text)
-        parsed = urlparse(href)
-        params = parse_qs(parsed.query)
-        for key in ("redirect_url", "url"):
-            if key in params and params[key]:
-                candidate = unquote(params[key][0])
-                if ".onion" in candidate:
-                    return self._normalize(candidate)
-        if ".onion" in href:
-            return self._normalize(href)
-        return None
-
-    def _normalize(self, value):
-        value = value.strip()
-        if not value.startswith("http://") and not value.startswith("https://"):
-            value = "http://" + value
-        return value
+                return hits
+        if hits:
+            return hits
+        log.warning("ahmia li.result markup not matched, scanning onion links")
+        return scan_onion_anchors(soup, self.name, limit, seen,
+                                  exclude_host=urlparse(self.base_url).hostname)

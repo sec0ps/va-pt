@@ -1,35 +1,92 @@
+{#
+=============================================================================
+VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
+=============================================================================
+
+Author: Keith Pachulski
+Company: Red Cell Security, LLC
+Email: keith@redcellsecurity.org
+Website: www.redcellsecurity.org
+
+Copyright (c) 2026 Keith Pachulski. All rights reserved.
+
+License: This software is licensed under the MIT License.
+         You are free to use, modify, and distribute this software
+         in accordance with the terms of the license.
+
+Purpose: Base layout. Sidebar shell with workspaces carrying open and high-
+         severity counts, admin navigation, flash messages, and a bare layout
+         for the sign-in page.
+
+DISCLAIMER: This software is provided "as-is," without warranty of any kind,
+            express or implied, including but not limited to the warranties
+            of merchantability, fitness for a particular purpose, and non-infringement.
+            In no event shall the authors or copyright holders be liable for any claim,
+            damages, or other liability, whether in an action of contract, tort, or otherwise,
+            arising from, out of, or in connection with the software or the use or other dealings
+            in the software.
+
+NOTICE: This toolkit is intended for authorized security testing only.
+        Users are responsible for ensuring compliance with all applicable laws
+        and regulations. Unauthorized use of these tools may violate local,
+        state, federal, and international laws.
+
+=============================================================================
+-#}
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>darkweb recon</title>
+<title>{% block title %}darkweb recon{% endblock %} · Red Cell</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+{% block head %}{% endblock %}
 </head>
 <body>
-<header>
-  <span class="brand">darkweb recon</span>
-  {% if current_user %}
-  <nav>
-    <a href="{{ url_for('ui.dashboard') }}">workspaces</a>
-    {% if current_user.role == 'admin' %}
-    <a href="{{ url_for('ui.admin_users') }}">users</a>
-    <a href="{{ url_for('ui.admin_sources') }}">sources</a>
-    <a href="{{ url_for('ui.admin_settings') }}">settings</a>
-    {% endif %}
-    <a href="{{ url_for('ui.help_page') }}">help</a>
-    <span class="who">{{ current_user.username }} ({{ current_user.role }})</span>
-    <a href="{{ url_for('ui.logout') }}">logout</a>
+{% if current_user %}
+<div class="shell">
+<aside class="sidebar">
+  <a class="brand" href="{{ url_for('ui.dashboard') }}">
+    <span class="brand-mark">RC</span>
+    <span class="brand-name">Darkweb recon<small>Red Cell Security</small></span>
+  </a>
+  <nav class="nav-group">
+    <a href="{{ url_for('ui.dashboard') }}" class="{{ 'active' if request.endpoint == 'ui.dashboard' }}">Overview</a>
+  </nav>
+  <nav class="nav-group">
+    <h4>Workspaces</h4>
+    {% for w in nav_workspaces %}
+    <a href="{{ url_for('ui.workspace_detail', wid=w.id) }}" class="{{ 'active' if (ws is defined and ws and ws.id == w.id) }}">
+      <span>{{ w.name }}</span>
+      {% if w.open.hot %}<span class="nav-count hot" title="{{ w.open.hot }} new high/critical">{{ w.open.hot }}</span>
+      {% elif w.open.new %}<span class="nav-count" title="{{ w.open.new }} new findings">{{ w.open.new }}</span>{% endif %}
+    </a>
+    {% else %}
+    <span class="hint" style="padding:0 8px">none yet</span>
+    {% endfor %}
+  </nav>
+  {% if current_user.role == 'admin' %}
+  <nav class="nav-group">
+    <h4>Admin</h4>
+    <a href="{{ url_for('ui.admin_sources') }}" class="{{ 'active' if request.endpoint == 'ui.admin_sources' }}">Sources</a>
+    <a href="{{ url_for('ui.admin_users') }}" class="{{ 'active' if request.endpoint == 'ui.admin_users' }}">Users</a>
+    <a href="{{ url_for('ui.admin_settings') }}" class="{{ 'active' if request.endpoint == 'ui.admin_settings' }}">Settings</a>
   </nav>
   {% endif %}
-</header>
+  <div class="sidebar-foot">
+    <a href="{{ url_for('ui.help_page') }}">Help</a><br>
+    {{ current_user.username }} ({{ current_user.role }}) <a href="{{ url_for('ui.logout') }}">Sign out</a>
+  </div>
+</aside>
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}
-    {% for category, message in messages %}
-      <div class="flash {{ category }}">{{ message }}</div>
-    {% endfor %}
+    {% for category, message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
+</div>
+{% else %}
+{% block bare %}{% endblock %}
+{% endif %}
 </body>
 </html>

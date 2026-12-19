@@ -14,14 +14,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Standalone diagnostic that searches a target phrase against each
-#          configured onion search engine independently, over the subsystem's own
-#          managed Tor, so a single engine can be tested in isolation. Runs a
-#          staged probe per engine -- landing-page reachability, then the search
-#          query -- and classifies the outcome (unreachable, reachable-but-empty,
-#          markup-miss, or hits) so an operator can tell a dead or slow onion apart
-#          from a zero-result query or a parser drift. Fail-soft across engines
-#          with an end-of-run summary; does not touch the database or scheduler.
+# Purpose: Standalone per-source search tester for diagnosis over Tor. Probes any
+#          configured source, enabled or not, in two stages -- reachability, then
+#          one real query or crawl -- and classifies the outcome as unreachable,
+#          empty, parser drift, or hits. Its probe function also backs the
+#          console's probe button.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -37,7 +34,6 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/engine_probe.py
 
 """Standalone per-engine search tester for manual diagnosis over Tor.
 
@@ -62,7 +58,10 @@ _venv_base = os.environ.get("VA_PT_VENV") or os.path.join(
     "va-pt", "venvs")
 _venv_dir = os.path.join(_venv_base, "darkweb-recon")
 _venv_python = os.path.join(_venv_dir, "bin", "python")
-if os.path.exists(_venv_python) and os.path.abspath(sys.prefix) != os.path.abspath(_venv_dir):
+# Re-exec into the venv only when run as a script; the console and search.py
+# import probe_engine/build_engines from here and must never be replaced.
+if (__name__ == "__main__" and os.path.exists(_venv_python)
+        and os.path.abspath(sys.prefix) != os.path.abspath(_venv_dir)):
     os.execv(_venv_python, [_venv_python] + sys.argv)
 
 import json
@@ -73,24 +72,32 @@ import logging
 from config import Config
 from torctl import TorController, AttachedTorController, TorError, _port_available
 from fetch import TorFetcher, FetchError
-from sources.ahmia import AhmiaSource
-from sources.torch import TorchSource
-from sources.excavator import ExcavatorSource
-from sources.tor66 import Tor66Source
-from sources.onionlive import OnionLiveSource
+from sources import registry as source_registry
 
 log = logging.getLogger("recon.probe")
 
 
-def build_engines(config):
-    """Map engine name -> source instance, using configured base urls."""
-    return {
-        "ahmia": AhmiaSource(config.ahmia_base_url),
-        "torch": TorchSource(config.torch_base_url),
-        "excavator": ExcavatorSource(config.excavator_base_url),
-        "tor66": Tor66Source(config.tor66_base_url),
-        "onionlive": OnionLiveSource(config.onionlive_base_url),
-    }
+def build_engines(config, include_disabled=True):
+    """Map source name -> configured instance for every row in the database
+    (built-ins, ransomware.live, template presets, URL-watch instances). Falls
+    back to the built-in plugin defaults when no database exists yet."""
+    import db
+    try:
+        db.init_db()
+        rows = db.list_sources()
+    except Exception:
+        rows = []
+    if not rows:
+        rows = [{"name": n, "kind": k, "enabled": e, "config_json": json.dumps(c),
+                 "auth_blob": None} for n, k, e, c in source_registry.seed_rows()]
+    engines = {}
+    for row in rows:
+        if not include_disabled and not row["enabled"]:
+            continue
+        src = source_registry.build(row)
+        if src is not None:
+            engines[row["name"]] = src
+    return engines
 
 
 def classify_error(exc):
@@ -109,13 +116,19 @@ def classify_error(exc):
 
 def probe_engine(name, source, fetcher, term, limit, isolation):
     """Two-stage probe for one engine. Returns a result dict, never raises."""
-    home_url = source.base_url + "/"
+    home_url = source.probe_url
     out = {"engine": name, "home_url": home_url, "term": term}
+    if not home_url:
+        out.update(reachable=False, reach_seconds=0, error="no url configured",
+                   verdict="not configured (set a base url / urls first)")
+        return out
+    headers = source.request_headers()
+    direct = not source.uses_tor
 
     # Stage 1: landing-page reachability (isolates tor->onion from the query).
     t0 = time.time()
     try:
-        fetcher.get_with_retry(home_url, isolation=isolation)
+        fetcher.get_with_retry(home_url, isolation=isolation, headers=headers, direct=direct)
         out["reachable"] = True
         out["reach_seconds"] = round(time.time() - t0, 1)
     except (FetchError, Exception) as exc:  # noqa: BLE001 - probe must never abort
@@ -128,7 +141,10 @@ def probe_engine(name, source, fetcher, term, limit, isolation):
     # Stage 2: the actual search.
     t1 = time.time()
     try:
-        hits = source.search(term, fetcher, isolation=isolation, limit=limit)
+        if source.kind == "monitor":
+            hits = source.crawl(fetcher, isolation=isolation)
+        else:
+            hits = source.search(term, fetcher, isolation=isolation, limit=limit)
         out["search_seconds"] = round(time.time() - t1, 1)
         out["hits"] = [h.as_dict() for h in hits]
         out["hit_count"] = len(hits)
@@ -174,16 +190,18 @@ def emit(results, as_json):
 def summary(results):
     print("\n-- summary --")
     for r in results:
-        print("   %-10s %s" % (r["engine"], r.get("verdict", "?")))
+        print("   %-16s %s" % (r["engine"], r.get("verdict", "?")))
 
 
 def build_parser():
     p = argparse.ArgumentParser(
         description="Search a phrase against each onion search engine independently, over Tor")
-    p.add_argument("-t", "--term", required=True, action="append",
+    p.add_argument("-t", "--term", action="append", default=None,
                    help="target phrase to search, may be repeated")
     p.add_argument("-e", "--engine", action="append",
-                   help="engine to test (ahmia, torch, excavator, tor66, onionlive); repeatable; default all")
+                   help="source name to test (any row on the console sources page, enabled "
+                        "or not); repeatable; default every enabled source")
+    p.add_argument("--list", action="store_true", help="list known sources and exit")
     p.add_argument("-l", "--limit", type=int, default=25, help="max results per term")
     p.add_argument("--engagement", default="probe",
                    help="engagement tag used for circuit isolation")
@@ -244,12 +262,18 @@ def run(args):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
     engines = build_engines(config)
-    selected = args.engine or list(engines.keys())
+    if args.list:
+        for name, src in sorted(engines.items()):
+            print("%-16s %-8s %s" % (name, src.kind, src.probe_url))
+        return
+    selected = args.engine or list(build_engines(config, include_disabled=False).keys())
     unknown = [e for e in selected if e not in engines]
     if unknown:
         raise SystemExit("unknown engine(s): %s (known: %s)"
                          % (", ".join(unknown), ", ".join(engines)))
 
+    if not args.term:
+        raise SystemExit("--term is required (or use --list)")
     results = []
     try:
         tor = acquire_tor(config, args.tor_mode)

@@ -14,7 +14,7 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Console login page. The only unauthenticated view; presents the credential form that authenticates an operator into the darkweb recon console.
+Purpose: Sign-in page.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,16 +30,21 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/login.html
 -#}
 {% extends "base.html" %}
-{% block content %}
-<div class="card narrow">
-<h1>sign in</h1>
-<form method="post" action="{{ url_for('ui.login') }}" autocomplete="off">
-  <label>username<input name="username" autofocus autocomplete="off"></label>
-  <label>password<input name="password" type="password" autocomplete="off"></label>
-  <button type="submit">sign in</button>
-</form>
+{% block title %}Sign in{% endblock %}
+{% block bare %}
+<div class="login-wrap">
+<div class="login">
+  <span class="brand"><span class="brand-mark">RC</span><span class="brand-name">Darkweb recon<small>Red Cell Security</small></span></span>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}
+  {% endwith %}
+  <form method="post" class="card" autocomplete="off">
+    <label>Username<input name="username" autofocus autocomplete="username"></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password"></label>
+    <button type="submit" class="btn-primary">Sign in</button>
+  </form>
+</div>
 </div>
 {% endblock %}

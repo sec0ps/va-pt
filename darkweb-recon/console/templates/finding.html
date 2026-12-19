@@ -14,7 +14,9 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Finding detail page. Shows a single finding with its matched terms and the on-demand site-analysis control.
+Purpose: Finding page. Severity verdict, recommended actions, content matches,
+         snippet, source details, provenance, site analyses, triage and analyst
+         notes.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,80 +32,106 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/finding.html
 -#}
 {% extends "base.html" %}
+{% block title %}Finding {{ f.id }}{% endblock %}
 {% block content %}
-<h1>finding {{ f.id }}</h1>
-<p class="mono">{{ f.url }}</p>
-<p><strong>title</strong> {{ f.title or '(none)' }}</p>
-<p><strong>status</strong> {{ f.status }}</p>
-<p><strong>first seen</strong> {{ f.first_seen[:19] }} &nbsp; <strong>last seen</strong> {{ f.last_seen[:19] }}</p>
-<p><strong>snippet</strong></p>
-<pre>{{ f.snippet or '' }}</pre>
-
-<h2>surfaced by <small>which engine returned this URL, and the query that surfaced it &mdash; not content found on the page</small></h2>
-<table>
-<thead><tr><th>engine</th><th>query</th><th>first seen</th></tr></thead>
-<tbody>
-{% for s in finding_sources %}
-<tr><td>{{ s.source }}</td><td class="mono">{{ s.query }}</td><td>{{ s.first_seen[:19] }}</td></tr>
-{% else %}
-<tr><td>{{ f.source }}</td><td></td><td>{{ f.first_seen[:19] }}</td></tr>
-{% endfor %}
-</tbody>
-</table>
-{% if finding_sources|length > 1 %}<p class="hint">{{ finding_sources|length }} engines independently returned this URL.</p>{% endif %}
-
-<h2>matches <small>watch terms actually found in this result's title or snippet</small></h2>
-<table>
-<thead><tr><th>type</th><th>value</th><th>seen</th></tr></thead>
-<tbody>
-{% for m in matches %}
-<tr><td>{{ m.term_type }}</td><td class="mono">{{ m.matched_value }}</td><td>{{ m.created_at[:19] }}</td></tr>
-{% else %}
-<tr><td colspan="3">no watch terms found in the title or snippet</td></tr>
-{% endfor %}
-</tbody>
-</table>
-
-<h2>analysis</h2>
-<div class="row">
-<form method="post" action="{{ url_for('ui.analyze_finding', fid=f.id) }}" class="inline" autocomplete="off"><button>analyze this site</button></form>
-<a href="{{ url_for('ui.finding_page', fid=f.id) }}" target="_blank" rel="noopener noreferrer">view page</a>
-<span class="hint">fetches the site over Tor and extracts text into an inert report, no browser needed</span>
-</div>
-<table>
-<thead><tr><th>id</th><th>status</th><th>created</th><th></th></tr></thead>
-<tbody>
-{% for a in analyses %}
-<tr>
-<td>{{ a.id }}</td>
-<td>{{ a.status }}</td>
-<td>{{ a.created_at[:19] }}</td>
-<td><a href="{{ url_for('ui.analysis_report', aid=a.id) }}">view report</a>
-&nbsp;<a href="{{ url_for('ui.finding_page', fid=f.id) }}" target="_blank" rel="noopener noreferrer">view page</a></td>
-</tr>
-{% else %}
-<tr><td colspan="4">no analyses yet</td></tr>
-{% endfor %}
-</tbody>
-</table>
-
-<h2>triage</h2>
-<div class="row">
-<form method="post" action="{{ url_for('ui.analyze_finding', fid=f.id) }}" class="inline" autocomplete="off"><button>retry analysis</button></form>
-<span class="hint">re-run the site fetch if the last analysis failed or timed out</span>
-</div>
-<div class="row">
-<form method="post" action="{{ url_for('ui.finding_status', fid=f.id) }}" class="inline" autocomplete="off">
-<input type="hidden" name="next" value="{{ url_for('ui.workspace_detail', wid=f.workspace_id) }}">
-<button name="status" value="dismissed" class="danger">dismiss</button>
-</form>
-<span class="hint">mark this finding junk and return to the workspace</span>
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="{{ url_for('ui.workspace_detail', wid=f.workspace_id) }}">{{ ws.name }}</a> / finding {{ f.id }}</div>
+    <h1>{{ f.title or '(no title)' }}</h1>
+    <div class="finding-url" style="font-size:12.5px;margin-top:6px">{{ f.url }}</div>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{{ url_for('ui.finding_page', fid=f.id) }}" target="_blank" rel="noopener noreferrer">View inert snapshot</a>
+    <form method="post" action="{{ url_for('ui.analyze_finding', fid=f.id) }}" class="inline"><button>Analyze site</button></form>
+  </div>
 </div>
 
-<p class="row">
-<a href="{{ url_for('ui.workspace_detail', wid=f.workspace_id) }}">back to workspace</a>
-</p>
+<div class="verdict {{ f.severity | sevclass }}">
+  <div class="score">{{ f.score }}</div>
+  <div>
+    <div><span class="sev {{ f.severity | sevclass }}">{{ f.severity }}</span>&nbsp; <span class="tag cat-{{ f.category }}">{{ f.category | catlabel }}</span>&nbsp; <span class="tag status-{{ f.status }}">{{ f.status }}</span></div>
+    <div class="hint" style="margin-top:6px">
+      {% if matches %}{{ matches|length }} content match{{ 'es' if matches|length > 1 }}{% else %}No content match: an engine returned this URL for a query, nothing yet shows the term is on the page{% endif %},
+      surfaced by {{ finding_sources|length or 1 }} source{{ 's' if finding_sources|length > 1 }}.
+      First seen {{ f.first_seen | ts }}, last seen {{ f.last_seen | ts }}.
+    </div>
+  </div>
+</div>
+
+<div class="cols-main" style="margin-top:20px">
+<div>
+  <h2 style="margin-top:0">What to do</h2>
+  <div class="card"><ol class="steps">{% for step in actions %}<li>{{ step }}</li>{% endfor %}</ol></div>
+
+  <h2>Content matches <small>watch terms found in the title, snippet, or fetched page</small></h2>
+  <table>
+  <thead><tr><th>Type</th><th>Matched value</th><th>From term</th><th>Seen</th></tr></thead>
+  <tbody>
+  {% for m in matches %}
+  <tr><td><span class="tag">{{ m.term_type }}</span></td><td class="mono">{{ m.matched_value }}</td>
+      <td class="mono hint">{% if m.term_id is none %}hunt{% elif m.term_value %}{{ m.term_value }}{% else %}extract all{% endif %}</td>
+      <td class="hint num">{{ m.created_at | ts }}</td></tr>
+  {% else %}
+  <tr><td colspan="4" class="empty">None yet. Analyze the site to fetch more of it and re-match.</td></tr>
+  {% endfor %}
+  </tbody>
+  </table>
+
+  <h2>Snippet</h2>
+  <pre>{{ f.snippet or '(none)' }}</pre>
+
+  {% if meta %}
+  <h2>Source details</h2>
+  <div class="card"><dl class="kv">
+    {% for k, v in meta.items() if v %}<dt>{{ k | replace('_', ' ') }}</dt><dd class="{{ 'mono' if 'url' in k or k in ('website', 'screenshot') }}">{{ v }}</dd>{% endfor %}
+  </dl></div>
+  {% endif %}
+
+  <h2>Surfaced by <small>provenance: which source returned this URL, for which query</small></h2>
+  <table>
+  <thead><tr><th>Source</th><th>Query</th><th>First seen</th><th>Last seen</th></tr></thead>
+  <tbody>
+  {% for s in finding_sources %}
+  <tr><td>{{ s.source }}</td><td class="mono">{{ s.query }}</td><td class="hint num">{{ s.first_seen | ts }}</td><td class="hint num">{{ s.last_seen | ts }}</td></tr>
+  {% else %}
+  <tr><td>{{ f.source }}</td><td></td><td class="hint num">{{ f.first_seen | ts }}</td><td></td></tr>
+  {% endfor %}
+  </tbody>
+  </table>
+
+  <h2>Site analyses</h2>
+  <table>
+  <tbody>
+  {% for a in analyses %}
+  <tr><td><a href="{{ url_for('ui.analysis_report', aid=a.id) }}">Analysis {{ a.id }}</a></td><td>{{ a.status }}</td><td class="hint num">{{ a.created_at | ts }}</td></tr>
+  {% else %}
+  <tr><td class="empty">Not analyzed. Analysis crawls up to the configured page limit on this host over Tor, re-matches every watch term, and re-scores the finding.</td></tr>
+  {% endfor %}
+  </tbody>
+  </table>
+</div>
+
+<div class="stack">
+  <div class="card">
+    <h3>Triage</h3>
+    <form method="post" action="{{ url_for('ui.finding_status', fid=f.id) }}" class="row">
+      <input type="hidden" name="next" value="{{ url_for('ui.finding_detail', fid=f.id) }}">
+      <button name="status" value="confirmed" class="{{ 'btn-primary' if f.status != 'confirmed' }}">Confirm</button>
+      <button name="status" value="dismissed" class="danger">Dismiss</button>
+      {% if f.status != 'new' %}<button name="status" value="new" class="btn-ghost">Reset</button>{% endif %}
+    </form>
+    <form method="post" action="{{ url_for('ui.finding_rescore', fid=f.id) }}" style="margin-top:10px"><button class="btn-sm btn-ghost">Re-score</button></form>
+  </div>
+  <div class="card">
+    <h3>Analyst notes</h3>
+    <form method="post" action="{{ url_for('ui.finding_notes', fid=f.id) }}">
+      <textarea name="notes" rows="7" placeholder="What this is, who it concerns, what was done. Notes carry into every export.">{{ f.notes or '' }}</textarea>
+      <div class="form-foot"><button type="submit">Save notes</button></div>
+    </form>
+  </div>
+  {% if f.alerted_at %}<p class="hint">Alert sent {{ f.alerted_at | ts }}.</p>{% endif %}
+</div>
+</div>
 {% endblock %}

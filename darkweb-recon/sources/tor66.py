@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # =============================================================================
 # VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
 # =============================================================================
@@ -14,15 +13,10 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Tor66 onion search-engine source, queried over Tor. Submits the term
-#          as a direct GET to the engine's /search?q= endpoint -- no form
-#          discovery, ajax handshake, or session seeding is required -- and parses
-#          the server-rendered results. Each result is a div.result-block holding
-#          the target onion in its anchor href (deep links preserved so distinct
-#          paths remain distinct findings), a title, a breadcrumb, and a
-#          description in p#desc. Parsing is defensive: it prefers the result-block
-#          container and degrades to scanning onion-bearing anchors if that markup
-#          changes, so an upstream change lowers recall rather than raising.
+# Purpose: Tor66 onion search-engine source queried over Tor. Submits the term as
+#          a direct GET to /search?q= and parses div.result-block results,
+#          keeping deep links distinct and stripping advertisement markdown from
+#          snippets; degrades to scanning onion anchors on markup drift.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -38,7 +32,6 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/sources/tor66.py
 
 """Tor66 onion search-engine source queried over Tor.
 
@@ -58,25 +51,24 @@ from __future__ import annotations
 
 import re
 import logging
-from urllib.parse import urlencode, urlparse, parse_qs, unquote
+from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 
-from sources.base import SearchSource, Hit
+from sources.base import SearchSource, Hit, register, extract_onion, clean, text_of, scan_onion_anchors
 
 log = logging.getLogger("recon.tor66")
 
-ONION_HOST = r"(?:[a-z2-7]{56}|[a-z2-7]{16})\.onion"
-ONION_RE = re.compile(r"(?:https?://)?" + ONION_HOST + r"[^\s\"'<>]*", re.IGNORECASE)
 AD_MARKDOWN_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
+@register
 class Tor66Source(SearchSource):
     name = "tor66"
-    kind = "search"
-
-    def __init__(self, base_url):
-        self.base_url = base_url.rstrip("/")
+    label = "Tor66"
+    description = "Tor66 Deep Search (server-rendered GET)."
+    default_base_url = "https://tor66.org"
+    builtin = True
 
     def search(self, term, fetcher, isolation="default", limit=50):
         url = "%s/search?%s" % (self.base_url, urlencode({"q": term}))
@@ -85,73 +77,32 @@ class Tor66Source(SearchSource):
 
     def _parse(self, html, limit):
         soup = BeautifulSoup(html, "lxml")
-        hits = []
-        seen = set()
+        hits, seen = [], set()
         for block in soup.select("div.result-block"):
-            hit = self._parse_block(block)
-            if hit is None or hit.url in seen:
+            link = (block.select_one("div.title a[href]")
+                    or block.select_one('a[data-category="text-result"][href]'))
+            if link is None:
                 continue
-            seen.add(hit.url)
-            hits.append(hit.finalize())
+            onion = extract_onion(link["href"])
+            if onion is None or onion in seen:
+                continue
+            seen.add(onion)
+            hits.append(Hit(source=self.name, url=onion,
+                            title=text_of(link) or link.get("title") or onion,
+                            snippet=self._snippet(block)).finalize())
             if len(hits) >= limit:
                 return hits
         if hits:
             return hits
+        log.warning("tor66 result-block markup not matched, scanning onion links")
+        return scan_onion_anchors(soup, self.name, limit, seen)
 
-        log.warning("tor66 result-block markup not matched, scanning onion links (markup may differ)")
-        for link in soup.find_all("a", href=True):
-            onion = self._extract_onion(link["href"])
-            if onion is None or onion in seen:
-                continue
-            seen.add(onion)
-            title = self._clean(link.get_text(" ")) or link.get("title") or onion
-            hits.append(Hit(source=self.name, url=onion, title=title, snippet="").finalize())
-            if len(hits) >= limit:
-                break
-        return hits
-
-    def _parse_block(self, block):
-        link = (block.select_one("div.title a[href]")
-                or block.select_one('a[data-category="text-result"][href]'))
-        if link is None:
-            return None
-        onion = self._extract_onion(link["href"])
-        if onion is None:
-            return None
-        title = self._clean(link.get_text(" ")) or link.get("title") or onion
-        return Hit(source=self.name, url=onion, title=title, snippet=self._snippet(block))
-
-    def _snippet(self, block):
+    @staticmethod
+    def _snippet(block):
         desc = block.find("p", id="desc")
         if desc is not None:
-            text = self._clean(AD_MARKDOWN_RE.sub("", desc.get_text(" ")))
+            text = clean(AD_MARKDOWN_RE.sub("", desc.get_text(" ")))
             if text:
                 return text
         crumb = block.select_one("div.sbreadcrub")
-        if crumb is not None:
-            return self._clean(crumb.get_text(" "))
-        return ""
-
-    def _extract_onion(self, href):
-        parsed = urlparse(href)
-        params = parse_qs(parsed.query)
-        for key in ("redirect_url", "url", "u", "r"):
-            if key in params and params[key]:
-                candidate = unquote(params[key][0])
-                if ".onion" in candidate:
-                    return self._normalize(candidate)
-        if ".onion" in href:
-            match = ONION_RE.search(href)
-            if match:
-                return self._normalize(match.group(0))
-        return None
-
-    def _normalize(self, value):
-        value = value.strip()
-        if not value.lower().startswith(("http://", "https://")):
-            value = "http://" + value
-        return value
-
-    @staticmethod
-    def _clean(text):
-        return " ".join((text or "").split())
+        return clean(crumb.get_text(" ")) if crumb is not None else ""

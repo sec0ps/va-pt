@@ -13,7 +13,12 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: SQLite persistence layer for the darkweb recon subsystem. Creates the schema in WAL mode, seeds the built-in search sources, and provides the data-access functions for users, workspaces, watch terms, sources, jobs, schedules, findings, and matches.
+# Purpose: SQLite persistence layer for the darkweb recon subsystem. Creates and
+#          migrates the schema in WAL mode with owner-only file permissions,
+#          seeds sources from the plugin registry, and provides data access for
+#          users, workspaces, watch terms, sources and their secrets and probes,
+#          jobs and per-job results, schedules, findings with intel fields,
+#          matches, analyses, and settings.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -29,10 +34,10 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/db.py
 
 """SQLite schema and data-access layer for the darkweb recon service."""
 
+import os
 import json
 import hashlib
 import sqlite3
@@ -230,6 +235,20 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_analyses_finding ON analyses(finding_id)",
     "CREATE INDEX IF NOT EXISTS idx_analysis_pages_analysis ON analysis_pages(analysis_id)",
     """
+    CREATE TABLE IF NOT EXISTS job_findings (
+        job_id INTEGER NOT NULL,
+        finding_id INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        query TEXT,
+        is_new INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (job_id, finding_id, source),
+        FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
+        FOREIGN KEY (finding_id) REFERENCES findings(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_job_findings_finding ON job_findings(finding_id)",
+    """
     CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -239,47 +258,61 @@ SCHEMA = [
 ]
 
 
+# Columns added after the first release. init_db adds any that are missing so an
+# existing recon.db upgrades in place; new databases get them the same way.
+MIGRATIONS = [
+    ("findings", "category", "TEXT NOT NULL DEFAULT 'other'"),
+    ("findings", "score", "INTEGER NOT NULL DEFAULT 0"),
+    ("findings", "severity", "TEXT NOT NULL DEFAULT 'info'"),
+    ("findings", "category_hint", "TEXT"),
+    ("findings", "meta_json", "TEXT"),
+    ("findings", "notes", "TEXT"),
+    ("findings", "alerted_at", "TEXT"),
+    ("jobs", "adhoc_json", "TEXT"),
+    ("jobs", "label", "TEXT"),
+    ("sources", "last_probe_json", "TEXT"),
+]
+
+POST_MIGRATION_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_findings_ws_score ON findings(workspace_id, score)",
+]
+
+
+def _columns(conn, table):
+    return {row["name"] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+
+
 def init_db():
     _config.ensure_dirs()
     with connection() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         for statement in SCHEMA:
             conn.execute(statement)
-        cur = conn.execute("SELECT id FROM sources WHERE name = ?", ("ahmia",))
-        if cur.fetchone() is None:
+        for table, column, decl in MIGRATIONS:
+            if column not in _columns(conn, table):
+                conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+        for statement in POST_MIGRATION_INDEXES:
+            conn.execute(statement)
+    seed_sources()
+    for path in (_config.db_path, _config.db_path + "-wal", _config.db_path + "-shm"):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def seed_sources():
+    """Insert any built-in or preset source row that does not exist yet. Existing
+    rows (and the operator's enable/disable and config choices) are never touched."""
+    from sources.registry import seed_rows
+    with connection() as conn:
+        for name, kind, enabled, cfg in seed_rows():
+            if conn.execute("SELECT 1 FROM sources WHERE name = ?", (name,)).fetchone():
+                continue
             conn.execute(
                 "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("ahmia", "search", 1, json.dumps({}), None, _now()),
-            )
-        cur = conn.execute("SELECT id FROM sources WHERE name = ?", ("torch",))
-        if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("torch", "search", 1, json.dumps({}), None, _now()),
-            )
-        cur = conn.execute("SELECT id FROM sources WHERE name = ?", ("excavator",))
-        if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("excavator", "search", 1, json.dumps({}), None, _now()),
-            )
-        cur = conn.execute("SELECT id FROM sources WHERE name = ?", ("tor66",))
-        if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("tor66", "search", 1, json.dumps({}), None, _now()),
-            )
-        cur = conn.execute("SELECT id FROM sources WHERE name = ?", ("onionlive",))
-        if cur.fetchone() is None:
-            conn.execute(
-                "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("onionlive", "search", 1, json.dumps({}), None, _now()),
-            )
+                "VALUES (?, ?, ?, ?, NULL, ?)",
+                (name, kind, 1 if enabled else 0, json.dumps(cfg), _now()))
 
 
 # users
@@ -484,15 +517,31 @@ def delete_watch_term(term_id):
 
 # jobs
 
-def create_job(workspace_id, trigger, source_subset, created_by):
+def create_job(workspace_id, trigger, source_subset, created_by, adhoc=None, label=None):
     subset = json.dumps(source_subset) if source_subset else None
     with connection() as conn:
         cur = conn.execute(
-            "INSERT INTO jobs (workspace_id, status, trigger, source_subset, created_at, created_by) "
-            "VALUES (?, 'queued', ?, ?, ?, ?)",
-            (workspace_id, trigger, subset, _now(), created_by),
+            "INSERT INTO jobs (workspace_id, status, trigger, source_subset, created_at, "
+            "created_by, adhoc_json, label) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?)",
+            (workspace_id, trigger, subset, _now(), created_by,
+             json.dumps(adhoc) if adhoc else None, label),
         )
         return cur.lastrowid
+
+
+def set_job_progress(job_id, stats):
+    with connection() as conn:
+        conn.execute("UPDATE jobs SET stats_json = ? WHERE id = ?", (json.dumps(stats), job_id))
+
+
+def fail_stale_jobs():
+    """Jobs left queued/running by a previous process can never finish; close them."""
+    with connection() as conn:
+        for table in ("jobs", "analyses"):
+            conn.execute(
+                "UPDATE %s SET status = 'failed', finished_at = ?, "
+                "error = 'interrupted by service restart' "
+                "WHERE status IN ('queued', 'running')" % table, (_now(),))
 
 
 def mark_job_running(job_id):
@@ -644,27 +693,31 @@ def _finding_key(url):
 
 
 def upsert_finding(workspace_id, job_id, hit, snippet_max):
+    # Sources run in parallel, so two engines can return the same URL at the same
+    # moment: insert-or-ignore on the (workspace, url key) constraint decides who
+    # created it, atomically, instead of a racy select-then-insert.
     snippet = (hit["snippet"] or "")[:snippet_max]
     key = _finding_key(hit["url"])
     now = _now()
     with connection() as conn:
-        existing = conn.execute(
-            "SELECT id FROM findings WHERE workspace_id = ? AND content_hash = ?",
-            (workspace_id, key),
-        ).fetchone()
-        if existing is None:
-            cur = conn.execute(
-                "INSERT INTO findings (workspace_id, job_id, source, url, title, snippet, "
-                "content_hash, status, first_seen, last_seen) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)",
-                (workspace_id, job_id, hit["source"], hit["url"], hit["title"], snippet,
-                 key, now, now),
-            )
+        cur = conn.execute(
+            "INSERT INTO findings (workspace_id, job_id, source, url, title, snippet, "
+            "content_hash, status, first_seen, last_seen, category_hint, meta_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?) "
+            "ON CONFLICT(workspace_id, content_hash) DO NOTHING",
+            (workspace_id, job_id, hit["source"], hit["url"], hit["title"], snippet,
+             key, now, now, hit.get("category_hint") or None,
+             json.dumps(hit.get("meta") or {}) if hit.get("meta") else None),
+        )
+        if cur.rowcount == 1:
             return cur.lastrowid, True
-        finding_id = existing["id"]
+        finding_id = conn.execute(
+            "SELECT id FROM findings WHERE workspace_id = ? AND content_hash = ?",
+            (workspace_id, key)).fetchone()["id"]
         conn.execute(
-            "UPDATE findings SET last_seen = ?, job_id = ? WHERE id = ?",
-            (now, job_id, finding_id),
+            "UPDATE findings SET last_seen = ?, job_id = ?, "
+            "category_hint = COALESCE(category_hint, ?) WHERE id = ?",
+            (now, job_id, hit.get("category_hint") or None, finding_id),
         )
         return finding_id, False
 
@@ -714,31 +767,54 @@ def add_finding_match(finding_id, term_id, term_type, matched_value):
         )
 
 
-def list_findings(workspace_id, status=None, limit=200, offset=0, matched=False):
-    query = "SELECT * FROM findings WHERE workspace_id = ?"
-    params = [workspace_id]
-    if status:
-        query += " AND status = ?"
-        params.append(status)
-    if matched:
-        query += " AND EXISTS (SELECT 1 FROM finding_matches m WHERE m.finding_id = findings.id)"
-    query += " ORDER BY last_seen DESC LIMIT ? OFFSET ?"
-    params.append(limit)
-    params.append(offset)
-    with connection() as conn:
-        return _rows(conn.execute(query, params))
+SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 
 
-def count_findings(workspace_id, status=None, matched=False):
-    query = "SELECT COUNT(*) AS c FROM findings WHERE workspace_id = ?"
+def _finding_filters(workspace_id, status=None, matched=False, severity=None,
+                     category=None, text=None):
+    where = ["workspace_id = ?"]
     params = [workspace_id]
     if status:
-        query += " AND status = ?"
+        where.append("status = ?")
         params.append(status)
     if matched:
-        query += " AND EXISTS (SELECT 1 FROM finding_matches m WHERE m.finding_id = findings.id)"
+        where.append("EXISTS (SELECT 1 FROM finding_matches m WHERE m.finding_id = findings.id)")
+    if severity in SEVERITY_ORDER:
+        allowed = SEVERITY_ORDER[:SEVERITY_ORDER.index(severity) + 1]
+        where.append("severity IN (%s)" % _placeholders(allowed))
+        params.extend(allowed)
+    if category:
+        where.append("category = ?")
+        params.append(category)
+    if text:
+        where.append("(title LIKE ? OR snippet LIKE ? OR url LIKE ? OR notes LIKE ?)")
+        like = "%" + text + "%"
+        params.extend([like, like, like, like])
+    return " AND ".join(where), params
+
+
+SORTS = {
+    "score": "score DESC, last_seen DESC",
+    "recent": "last_seen DESC",
+    "first": "first_seen DESC",
+}
+
+
+def list_findings(workspace_id, status=None, limit=200, offset=0, matched=False,
+                  severity=None, category=None, text=None, sort="score"):
+    where, params = _finding_filters(workspace_id, status, matched, severity, category, text)
+    query = "SELECT * FROM findings WHERE %s ORDER BY %s LIMIT ? OFFSET ?" % (
+        where, SORTS.get(sort, SORTS["score"]))
     with connection() as conn:
-        return conn.execute(query, params).fetchone()["c"]
+        return _rows(conn.execute(query, params + [limit, offset]))
+
+
+def count_findings(workspace_id, status=None, matched=False, severity=None,
+                   category=None, text=None):
+    where, params = _finding_filters(workspace_id, status, matched, severity, category, text)
+    with connection() as conn:
+        return conn.execute("SELECT COUNT(*) AS c FROM findings WHERE %s" % where,
+                            params).fetchone()["c"]
 
 
 def get_finding(finding_id):
@@ -747,9 +823,13 @@ def get_finding(finding_id):
 
 
 def list_matches_for_finding(finding_id):
+    # term_value is the watch term's own value: blank for an extract-all term,
+    # which intel weighs lower than a match on a client-specific value.
     with connection() as conn:
         return _rows(conn.execute(
-            "SELECT * FROM finding_matches WHERE finding_id = ? ORDER BY id", (finding_id,)))
+            "SELECT m.*, t.term AS term_value FROM finding_matches m "
+            "LEFT JOIN watch_terms t ON t.id = m.term_id "
+            "WHERE m.finding_id = ? ORDER BY m.id", (finding_id,)))
 
 
 def set_finding_status(finding_id, status):
@@ -838,3 +918,173 @@ def set_setting(key, value):
 def delete_setting(key):
     with connection() as conn:
         conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+
+# sources (instances, secrets, probes)
+
+def get_source_by_name(name):
+    with connection() as conn:
+        return _row(conn.execute("SELECT * FROM sources WHERE name = ?", (name,)))
+
+
+def create_source(name, kind, enabled, config_dict):
+    with connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO sources (name, kind, enabled, config_json, auth_blob, created_at) "
+            "VALUES (?, ?, ?, ?, NULL, ?)",
+            (name, kind, 1 if enabled else 0, json.dumps(config_dict), _now()))
+        return cur.lastrowid
+
+
+def delete_source(source_id):
+    with connection() as conn:
+        conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+
+
+def update_source_secrets(source_id, secrets_dict):
+    with connection() as conn:
+        conn.execute("UPDATE sources SET auth_blob = ? WHERE id = ?",
+                     (json.dumps(secrets_dict) if secrets_dict else None, source_id))
+
+
+def set_source_probe(source_id, result):
+    with connection() as conn:
+        conn.execute("UPDATE sources SET last_probe_json = ? WHERE id = ?",
+                     (json.dumps(result), source_id))
+
+
+# job results
+
+def link_job_finding(job_id, finding_id, source, query, is_new):
+    with connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO job_findings (job_id, finding_id, source, query, is_new, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (job_id, finding_id, source, (query or "")[:200], 1 if is_new else 0, _now()))
+
+
+def list_job_findings(job_id, limit=500):
+    with connection() as conn:
+        rows = _rows(conn.execute(
+            "SELECT f.*, GROUP_CONCAT(DISTINCT jf.source) AS job_sources, "
+            "MAX(jf.is_new) AS job_new, "
+            "(SELECT COUNT(*) FROM finding_matches m WHERE m.finding_id = f.id) AS match_count "
+            "FROM job_findings jf JOIN findings f ON f.id = jf.finding_id "
+            "WHERE jf.job_id = ? GROUP BY f.id ORDER BY f.score DESC, f.id DESC LIMIT ?",
+            (job_id, limit)))
+    return rows
+
+
+# finding intel and analyst fields
+
+def update_finding_intel(finding_id, category, score, severity):
+    with connection() as conn:
+        conn.execute("UPDATE findings SET category = ?, score = ?, severity = ? WHERE id = ?",
+                     (category, score, severity, finding_id))
+
+
+def set_finding_notes(finding_id, notes):
+    with connection() as conn:
+        conn.execute("UPDATE findings SET notes = ? WHERE id = ?", (notes, finding_id))
+
+
+def mark_finding_alerted(finding_id):
+    with connection() as conn:
+        conn.execute("UPDATE findings SET alerted_at = ? WHERE id = ?", (_now(), finding_id))
+
+
+def match_count_map(finding_ids):
+    ids = list(finding_ids)
+    if not ids:
+        return {}
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT finding_id, COUNT(*) AS c FROM finding_matches WHERE finding_id IN (%s) "
+            "GROUP BY finding_id" % _placeholders(ids), ids).fetchall()
+    return {r["finding_id"]: r["c"] for r in rows}
+
+
+def count_findings_by(workspace_ids, column):
+    if column not in ("severity", "category", "status"):
+        raise ValueError(column)
+    ids = list(workspace_ids)
+    if not ids:
+        return {}
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT %s AS k, COUNT(*) AS c FROM findings WHERE workspace_id IN (%s) "
+            "AND status != 'dismissed' GROUP BY %s" % (column, _placeholders(ids), column),
+            ids).fetchall()
+    return {r["k"]: r["c"] for r in rows}
+
+
+def top_findings(workspace_ids, limit=10):
+    ids = list(workspace_ids)
+    if not ids:
+        return []
+    with connection() as conn:
+        return _rows(conn.execute(
+            "SELECT f.*, w.name AS workspace_name FROM findings f "
+            "JOIN workspaces w ON w.id = f.workspace_id "
+            "WHERE f.workspace_id IN (%s) AND f.status != 'dismissed' AND f.score > 0 "
+            "ORDER BY f.score DESC, f.last_seen DESC LIMIT ?" % _placeholders(ids),
+            ids + [limit]))
+
+
+def list_findings_for_export(workspace_id, include_dismissed=False):
+    query = "SELECT * FROM findings WHERE workspace_id = ?"
+    if not include_dismissed:
+        query += " AND status != 'dismissed'"
+    query += " ORDER BY score DESC, last_seen DESC"
+    with connection() as conn:
+        findings = _rows(conn.execute(query, (workspace_id,)))
+        if not findings:
+            return []
+        ids = [f["id"] for f in findings]
+        marks = _rows(conn.execute(
+            "SELECT m.finding_id, m.term_type, m.matched_value, t.term AS term_value "
+            "FROM finding_matches m LEFT JOIN watch_terms t ON t.id = m.term_id "
+            "WHERE m.finding_id IN (%s) ORDER BY m.id" % _placeholders(ids), ids))
+        srcs = _rows(conn.execute(
+            "SELECT finding_id, source, query FROM finding_sources WHERE finding_id IN (%s) "
+            "ORDER BY first_seen" % _placeholders(ids), ids))
+    by_m, by_s = {}, {}
+    for m in marks:
+        by_m.setdefault(m["finding_id"], []).append(m)
+    for r in srcs:
+        by_s.setdefault(r["finding_id"], []).append(r)
+    for f in findings:
+        f["matches"] = by_m.get(f["id"], [])
+        f["sources"] = by_s.get(f["id"], [])
+    return findings
+
+
+def find_watch_term(workspace_id, term, term_type):
+    with connection() as conn:
+        return _row(conn.execute(
+            "SELECT * FROM watch_terms WHERE workspace_id = ? AND lower(term) = lower(?) "
+            "AND term_type = ?", (workspace_id, term, term_type)))
+
+
+def workspace_term_counts():
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT workspace_id, COUNT(*) AS c FROM watch_terms WHERE enabled = 1 "
+            "GROUP BY workspace_id").fetchall()
+    return {r["workspace_id"]: r["c"] for r in rows}
+
+
+def workspace_open_counts():
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT workspace_id, COUNT(*) AS c, "
+            "SUM(CASE WHEN severity IN ('critical','high') THEN 1 ELSE 0 END) AS hot "
+            "FROM findings WHERE status = 'new' GROUP BY workspace_id").fetchall()
+    return {r["workspace_id"]: {"new": r["c"], "hot": r["hot"] or 0} for r in rows}
+
+
+def list_unscored_finding_ids():
+    with connection() as conn:
+        return [r["id"] for r in conn.execute(
+            "SELECT id FROM findings WHERE score = 0 AND category = 'other' "
+            "AND severity = 'info'").fetchall()]

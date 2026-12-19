@@ -14,7 +14,9 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Workspace detail page. Run-now controls, watch-term and schedule management, and paginated triage of findings for a single workspace.
+Purpose: Workspace page. Hunt bar plus tabs for findings (filters, bulk triage,
+         severity rail), watch terms with per-term runs and profile seeding,
+         schedules, runs, and export and manage.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,207 +32,306 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/workspace.html
 -#}
 {% extends "base.html" %}
+{% macro source_checks(sources, name='sources') %}
+{% for s in sources %}<label class="chip-check"><input type="checkbox" name="{{ name }}" value="{{ s.name }}"> {{ s.name }}{% if s.kind == 'monitor' %} <span class="faint">(watch)</span>{% endif %}</label>{% endfor %}
+{% endmacro %}
+{% block title %}{{ ws.name }}{% endblock %}
 {% block content %}
-<h1>{{ ws.name }} {% if ws.client %}<small>{{ ws.client }}</small>{% endif %}</h1>
-
-<div class="row">
-<form method="post" action="{{ url_for('ui.run_now', wid=ws.id) }}" autocomplete="off">
-  <button type="submit">run now</button>
-  <span class="hint">runs enabled terms against selected sources, or all enabled if none picked</span>
-  <div class="sources">
-  {% for s in sources %}
-    <label class="inline"><input type="checkbox" name="sources" value="{{ s.name }}"> {{ s.name }}</label>
-  {% endfor %}
+<div class="page-head">
+  <div>
+    <div class="crumbs"><a href="{{ url_for('ui.dashboard') }}">Overview</a> / workspace</div>
+    <h1>{{ ws.name }}</h1>
+    {% if ws.client %}<div class="sub">{{ ws.client }}</div>{% endif %}
   </div>
-</form>
+  <div class="actions">
+    <form method="post" action="{{ url_for('ui.run_now', wid=ws.id) }}" class="inline">
+      <button type="submit" title="every enabled term against every enabled source">Run all terms</button>
+    </form>
+    <a class="btn" href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='manage') }}">Export</a>
+  </div>
 </div>
 
-<h2>watch terms</h2>
+<form method="post" action="{{ url_for('ui.hunt', wid=ws.id) }}" autocomplete="off">
+  <div class="hunt">
+    <input name="q" placeholder="Hunt for a name, domain, email, handle, BIN..." aria-label="hunt query" required>
+    <select name="term_type" aria-label="term type">
+      {% for tt in term_types if tt != 'regex' %}<option value="{{ tt }}">{{ tt }}</option>{% endfor %}
+    </select>
+    <button type="submit" class="btn-primary">Hunt</button>
+  </div>
+  <div class="hunt-opts">
+    <label class="inline"><input type="checkbox" name="save" value="1"> keep as a watch term</label>
+    <span class="faint">Sources:</span>
+    {{ source_checks(sources) }}
+    <span class="hint">none ticked runs every enabled search source</span>
+  </div>
+</form>
+
+<nav class="tabs">
+  {% set open_total = counts.get('new', 0) + counts.get('confirmed', 0) %}
+  <a href="{{ url_for('ui.workspace_detail', wid=ws.id) }}" class="{{ 'active' if tab == 'findings' }}">Findings <span class="count">{{ open_total }}</span></a>
+  <a href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='terms') }}" class="{{ 'active' if tab == 'terms' }}">Watch terms <span class="count">{{ terms|length }}</span></a>
+  <a href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='schedules') }}" class="{{ 'active' if tab == 'schedules' }}">Schedules <span class="count">{{ schedules|length }}</span></a>
+  <a href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='jobs') }}" class="{{ 'active' if tab == 'jobs' }}">Runs</a>
+  <a href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='manage') }}" class="{{ 'active' if tab == 'manage' }}">Export and manage</a>
+</nav>
+
+{% if tab == 'findings' %}
+{% set here = url_for('ui.workspace_detail', wid=ws.id, page=page, **keep) %}
+<form method="get" action="{{ url_for('ui.workspace_detail', wid=ws.id) }}" class="filters" autocomplete="off">
+  <input type="search" name="q" value="{{ f.q or '' }}" placeholder="filter title, url, snippet, notes">
+  <select name="severity" aria-label="minimum severity">
+    <option value="">any severity</option>
+    {% for s in severities %}<option value="{{ s }}" {{ 'selected' if f.severity == s }}>{{ s }}{{ ' and up' if s != 'critical' }}</option>{% endfor %}
+  </select>
+  <select name="category" aria-label="category">
+    <option value="">any category</option>
+    {% for c in categories %}<option value="{{ c }}" {{ 'selected' if f.category == c }}>{{ c | catlabel }}</option>{% endfor %}
+  </select>
+  <select name="status" aria-label="status">
+    <option value="">open and dismissed</option>
+    {% for st in ('new', 'confirmed', 'dismissed') %}<option value="{{ st }}" {{ 'selected' if f.status == st }}>{{ st }}</option>{% endfor %}
+  </select>
+  <select name="sort" aria-label="sort">
+    <option value="score" {{ 'selected' if f.sort == 'score' }}>highest score</option>
+    <option value="recent" {{ 'selected' if f.sort == 'recent' }}>last seen</option>
+    <option value="first" {{ 'selected' if f.sort == 'first' }}>first seen</option>
+  </select>
+  <label class="inline"><input type="checkbox" name="matched" value="1" {{ 'checked' if f.matched }}> with content matches only</label>
+  <button type="submit">Apply</button>
+  {% if keep %}<a class="btn btn-ghost" href="{{ url_for('ui.workspace_detail', wid=ws.id) }}">Clear</a>{% endif %}
+</form>
+
+<form method="post" action="{{ url_for('ui.bulk_status', wid=ws.id) }}" id="bulk" class="bulk">
+  <input type="hidden" name="next" value="{{ here }}">
+  <label class="inline"><input type="checkbox" id="checkall" aria-label="select all on this page"> selected</label>
+  <button name="status" value="confirmed" class="btn-sm">Confirm</button>
+  <button name="status" value="dismissed" class="btn-sm danger">Dismiss</button>
+  <button name="status" value="new" class="btn-sm">Reset to new</button>
+  <span class="spacer"></span>
+  <span class="hint hide-sm">{% for s in severities if sev_counts.get(s) %}<span class="sev {{ s | sevclass }}">{{ sev_counts[s] }} {{ s }}</span>&nbsp;&nbsp;{% endfor %}</span>
+</form>
+
 <table>
-<thead><tr><th>type</th><th>term</th><th>enabled</th><th></th></tr></thead>
+<thead><tr><th style="width:26px"></th><th style="width:64px">Score</th><th>Finding</th><th class="hide-sm">Category</th><th class="hide-sm">Surfaced by</th><th class="hide-sm">Last seen</th><th></th></tr></thead>
+<tbody>
+{% for x in findings %}
+{% set srcs = source_map.get(x.id, [x.source]) %}
+<tr class="finding {{ x.severity | sevclass }} {{ x.status }}">
+  <td><input type="checkbox" name="ids" value="{{ x.id }}" form="bulk" class="rowcheck" aria-label="select finding {{ x.id }}"></td>
+  <td><span class="score {{ x.severity | sevclass }}">{{ x.score }}<small>{{ x.severity }}</small></span></td>
+  <td>
+    <a class="finding-title" href="{{ url_for('ui.finding_detail', fid=x.id) }}">{{ x.title or '(no title)' }}</a>
+    {% if x.status != 'new' %} <span class="tag status-{{ x.status }}">{{ x.status }}</span>{% endif %}
+    {% if match_map.get(x.id) %} <span class="tag">{{ match_map[x.id] }} match{{ 'es' if match_map[x.id] > 1 }}</span>{% endif %}
+    <div class="finding-url">{{ x.url }}</div>
+    {% if x.snippet %}<div class="finding-snip">{{ x.snippet }}</div>{% endif %}
+  </td>
+  <td class="hide-sm"><span class="tag cat-{{ x.category }}">{{ x.category | catlabel }}</span></td>
+  <td class="hide-sm hint">{{ srcs|join(', ') }}</td>
+  <td class="hide-sm hint num">{{ x.last_seen | ts }}</td>
+  <td class="actions-cell">
+    <form method="post" action="{{ url_for('ui.finding_status', fid=x.id) }}" class="inline">
+      <input type="hidden" name="next" value="{{ here }}">
+      {% if x.status != 'confirmed' %}<button name="status" value="confirmed" class="btn-sm">Confirm</button>{% endif %}
+      {% if x.status != 'dismissed' %}<button name="status" value="dismissed" class="btn-sm danger">Dismiss</button>{% else %}<button name="status" value="new" class="btn-sm">Restore</button>{% endif %}
+    </form>
+  </td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="empty">
+  {% if keep %}No findings match these filters.{% elif not terms %}No watch terms yet. Hunt above, or seed the workspace from a client profile on the Watch terms tab.{% else %}No findings yet. Run all terms, or hunt for something specific above.{% endif %}
+</td></tr>
+{% endfor %}
+</tbody>
+</table>
+
+<div class="pager">
+  <span class="hint">Page {{ page }} of {{ pages }}, {{ total }} findings</span>
+  {% if page > 1 %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, page=page-1, **keep) }}">Previous</a>{% endif %}
+  {% if page < pages %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, page=page+1, **keep) }}">Next</a>{% endif %}
+  <span class="spacer"></span>
+  <form method="get" action="{{ url_for('ui.workspace_detail', wid=ws.id) }}" class="inline">
+    {% for k, v in keep.items() if k != 'per_page' %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <label class="inline hint">Rows <select name="per_page" onchange="this.form.submit()">{% for size in page_sizes %}<option value="{{ size }}" {{ 'selected' if size == per_page }}>{{ size }}</option>{% endfor %}</select></label>
+  </form>
+</div>
+<script>
+(function () {
+  var all = document.getElementById('checkall');
+  if (!all) return;
+  all.addEventListener('change', function () {
+    document.querySelectorAll('.rowcheck').forEach(function (c) { c.checked = all.checked; });
+  });
+})();
+</script>
+
+{% elif tab == 'terms' %}
+<div class="cols-main">
+<div>
+<table>
+<thead><tr><th>Type</th><th>Value</th><th>State</th><th></th></tr></thead>
 <tbody>
 {% for t in terms %}
 {% if edit_id == t.id %}
-<tr>
-<td colspan="4">
-<form method="post" action="{{ url_for('ui.edit_term', tid=t.id) }}" class="inline" autocomplete="off">
-<select name="term_type">{% for tt in term_types %}<option value="{{ tt }}"{% if tt == t.term_type %} selected{% endif %}>{{ tt }}</option>{% endfor %}</select>
-<input name="term" value="{{ t.term or '' }}" placeholder="value, or blank to extract all of the type" autocomplete="off">
-<button type="submit">save</button>
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id) }}">cancel</a>
+<tr><td colspan="4">
+<form method="post" action="{{ url_for('ui.edit_term', tid=t.id) }}" class="row" autocomplete="off">
+  <select name="term_type">{% for tt in term_types %}<option value="{{ tt }}" {{ 'selected' if tt == t.term_type }}>{{ tt }}</option>{% endfor %}</select>
+  <input name="term" value="{{ t.term or '' }}" placeholder="value, or blank to extract every value of the type" style="flex:1">
+  <button type="submit" class="btn-primary">Save</button>
+  <a class="btn btn-ghost" href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='terms') }}">Cancel</a>
 </form>
-</td>
-</tr>
+</td></tr>
 {% else %}
 <tr>
-<td>{{ t.term_type }}</td>
-<td class="mono">{{ t.term or '(any)' }}</td>
-<td>{{ 'yes' if t.enabled else 'no' }}</td>
-<td>
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id, edit=t.id) }}">edit</a>
-<form method="post" action="{{ url_for('ui.toggle_term', tid=t.id) }}" class="inline" autocomplete="off"><button>toggle</button></form>
-<form method="post" action="{{ url_for('ui.delete_term', tid=t.id) }}" class="inline" autocomplete="off"><button class="danger">delete</button></form>
-</td>
+  <td><span class="tag">{{ t.term_type }}</span></td>
+  <td class="mono">{% if t.term %}{{ t.term }}{% else %}<span class="faint">extract every {{ t.term_type }}</span>{% endif %}</td>
+  <td><span class="tag {{ 'on' if t.enabled else 'off' }}">{{ 'on' if t.enabled else 'off' }}</span></td>
+  <td class="actions-cell">
+    {% if t.term and t.term_type != 'regex' %}
+    <form method="post" action="{{ url_for('ui.run_term', tid=t.id) }}" class="inline"><button class="btn-sm" title="query every enabled source for just this term">Run</button></form>
+    {% endif %}
+    <a class="btn btn-sm btn-ghost" href="{{ url_for('ui.workspace_detail', wid=ws.id, tab='terms', edit=t.id) }}">Edit</a>
+    <form method="post" action="{{ url_for('ui.toggle_term', tid=t.id) }}" class="inline"><button class="btn-sm btn-ghost">{{ 'Disable' if t.enabled else 'Enable' }}</button></form>
+    <form method="post" action="{{ url_for('ui.delete_term', tid=t.id) }}" class="inline"><button class="btn-sm danger">Delete</button></form>
+  </td>
 </tr>
 {% endif %}
 {% else %}
-<tr><td colspan="4">no terms</td></tr>
+<tr><td colspan="4" class="empty">No watch terms. Seed them from a profile on the right, or add one below.</td></tr>
 {% endfor %}
 </tbody>
 </table>
 
-<div class="card">
-<h3>add term</h3>
-<form method="post" action="{{ url_for('ui.add_term', wid=ws.id) }}" autocomplete="off">
-<label>type
-<select name="term_type">
-{% for tt in term_types %}<option value="{{ tt }}">{{ tt }}</option>{% endfor %}
-</select></label>
-<label>term<input name="term" placeholder="value, or blank to extract all of the type" autocomplete="off"></label>
-<button type="submit">add</button>
+<div class="card" style="margin-top:16px">
+<h3>Add a term</h3>
+<form method="post" action="{{ url_for('ui.add_term', wid=ws.id) }}" class="row" autocomplete="off">
+  <select name="term_type">{% for tt in term_types %}<option value="{{ tt }}">{{ tt }}</option>{% endfor %}</select>
+  <input name="term" placeholder="value, or blank to extract every value of the type" style="flex:1">
+  <button type="submit">Add term</button>
 </form>
+<p class="hint">Valued terms are sent to the sources as queries. Blank extractor terms and regex terms only match against what valued terms surface. <a href="{{ url_for('ui.help_page') }}">Term types</a></p>
+</div>
 </div>
 
-<h2>schedules</h2>
-{% set preset_specs = {'hourly': 'every hour', 'daily': 'daily 00:00', 'weekly': 'sun 00:00', 'monthly': '1st 00:00'} %}
+<div class="card">
+<h3>Seed from a profile</h3>
+<p class="hint" style="margin-top:0">Builds a full term set for a client, or for yourself. Comma or one per line. Duplicates are skipped.</p>
+<form method="post" action="{{ url_for('ui.seed_profile', wid=ws.id) }}" class="stack" autocomplete="off">
+  <label>Organization or person names<textarea name="names" rows="2" placeholder="Acme Corporation&#10;Acme Corp"></textarea></label>
+  <label>Domains<textarea name="domains" rows="2" placeholder="acme.com, acme.io"></textarea></label>
+  <label>Specific email addresses<textarea name="emails" rows="2" placeholder="ceo@acme.com"></textarea></label>
+  <label>Executives and key staff<textarea name="people" rows="2" placeholder="Jane Doe"></textarea></label>
+  <label>Usernames and handles<textarea name="handles" rows="2" placeholder="acme_it, jdoe1984"></textarea></label>
+  <label>Products, brands, internal project names<textarea name="keywords" rows="2"></textarea></label>
+  <label>Public IPs<textarea name="ips" rows="2" placeholder="203.0.113.10"></textarea></label>
+  <label>Card BINs<input name="bins" placeholder="412345, 552233"></label>
+  <label class="inline"><input type="checkbox" name="extractors" value="1"> also add blank credential and email extractors</label>
+  <p class="hint" style="margin:0">A domain adds domain, @domain email, and @domain credential terms. An email adds email and credential terms.</p>
+  <div><button type="submit" class="btn-primary">Add terms</button></div>
+</form>
+</div>
+</div>
+
+{% elif tab == 'schedules' %}
+{% set preset_specs = {'hourly': 'top of every hour', 'daily': 'daily 00:00', 'weekly': 'Sundays 00:00', 'monthly': '1st of the month 00:00'} %}
 <table>
-<thead><tr><th>name</th><th>kind</th><th>spec</th><th>enabled</th><th>last run</th><th></th></tr></thead>
+<thead><tr><th>Name</th><th>When</th><th>Sources</th><th>State</th><th>Last run</th><th></th></tr></thead>
 <tbody>
 {% for s in schedules %}
 <tr>
-<td>{{ s.name or '' }}</td>
-<td>{{ s.kind }}</td>
-<td class="mono">{% if s.kind == 'interval' %}{{ s.interval_seconds }}s{% elif s.kind == 'cron' %}{{ s.cron }}{% else %}{{ preset_specs.get(s.kind, s.kind) }}{% endif %}</td>
-<td>{{ 'yes' if s.enabled else 'no' }}</td>
-<td>{{ (s.last_run_at or '')[:19] }}</td>
-<td>
-<form method="post" action="{{ url_for('ui.toggle_schedule', sid=s.id) }}" class="inline" autocomplete="off"><button>toggle</button></form>
-<form method="post" action="{{ url_for('ui.delete_schedule', sid=s.id) }}" class="inline" autocomplete="off"><button class="danger">delete</button></form>
-</td>
+  <td>{{ s.name or '(unnamed)' }}</td>
+  <td class="mono">{% if s.kind == 'interval' %}every {{ s.interval_seconds }}s{% elif s.kind == 'cron' %}{{ s.cron }}{% else %}{{ preset_specs.get(s.kind, s.kind) }}{% endif %}</td>
+  {% set sub = s.source_subset | fromjson if s.source_subset else None %}
+  <td class="hint">{{ sub | join(', ') if sub else 'all enabled' }}</td>
+  <td><span class="tag {{ 'on' if s.enabled else 'off' }}">{{ 'on' if s.enabled else 'off' }}</span></td>
+  <td class="hint num">{{ s.last_run_at | ts }}</td>
+  <td class="actions-cell">
+    <form method="post" action="{{ url_for('ui.toggle_schedule', sid=s.id) }}" class="inline"><button class="btn-sm btn-ghost">{{ 'Pause' if s.enabled else 'Resume' }}</button></form>
+    <form method="post" action="{{ url_for('ui.delete_schedule', sid=s.id) }}" class="inline"><button class="btn-sm danger">Delete</button></form>
+  </td>
 </tr>
 {% else %}
-<tr><td colspan="6">no schedules</td></tr>
+<tr><td colspan="6" class="empty">No schedules. Recurring runs catch new posts as they appear.</td></tr>
 {% endfor %}
 </tbody>
 </table>
-
-<div class="card">
-<h3>add schedule</h3>
+<div class="card" style="margin-top:16px">
+<h3>Add a schedule</h3>
 <form method="post" action="{{ url_for('ui.add_schedule', wid=ws.id) }}" autocomplete="off">
-<label>name<input name="name" autocomplete="off"></label>
-<label>frequency
-<select name="frequency" id="freqSelect">
-<option value="hourly">hourly</option>
-<option value="daily">daily</option>
-<option value="weekly">weekly</option>
-<option value="monthly">monthly</option>
-<option value="other">other</option>
-</select></label>
-<span id="customFields">
-<label>custom kind
-<select name="custom_kind">
-<option value="interval">interval</option>
-<option value="cron">cron</option>
-</select></label>
-<label>interval seconds<input name="interval_seconds" placeholder="e.g. 3600" autocomplete="off"></label>
-<label>cron<input name="cron" placeholder="e.g. */30 * * * *" autocomplete="off"></label>
-</span>
-<div class="sources">
-{% for s in sources %}
-<label class="inline"><input type="checkbox" name="sources" value="{{ s.name }}"> {{ s.name }}</label>
-{% endfor %}
-</div>
-<button type="submit">add</button>
+  <div class="field-grid">
+    <label>Name<input name="name" placeholder="nightly sweep"></label>
+    <label>Frequency
+      <select name="frequency" id="freqSelect">
+        <option value="hourly">hourly</option><option value="daily" selected>daily</option>
+        <option value="weekly">weekly</option><option value="monthly">monthly</option>
+        <option value="other">custom</option>
+      </select></label>
+    <label class="custom">Custom kind<select name="custom_kind"><option value="interval">interval</option><option value="cron">cron</option></select></label>
+    <label class="custom">Interval seconds<input name="interval_seconds" placeholder="21600"></label>
+    <label class="custom">Cron<input name="cron" placeholder="15 */6 * * *"></label>
+  </div>
+  <div class="hunt-opts">{{ source_checks(sources) }}<span class="hint">none ticked runs every enabled source</span></div>
+  <div class="form-foot"><button type="submit">Add schedule</button></div>
 </form>
-<p class="hint">hourly runs at the top of the hour, daily at 00:00, weekly sunday 00:00, monthly on the 1st at 00:00. use other to set a custom interval in seconds or a cron expression.</p>
 <script>
 (function () {
   var sel = document.getElementById('freqSelect');
-  var custom = document.getElementById('customFields');
-  function update() { custom.style.display = sel.value === 'other' ? '' : 'none'; }
-  sel.addEventListener('change', update);
-  update();
+  function update() { document.querySelectorAll('label.custom').forEach(function (el) { el.style.display = sel.value === 'other' ? '' : 'none'; }); }
+  sel.addEventListener('change', update); update();
 })();
 </script>
 </div>
 
-<h2>findings <small>new {{ counts.get('new', 0) }} confirmed {{ counts.get('confirmed', 0) }} dismissed {{ counts.get('dismissed', 0) }}</small></h2>
-<div class="row">
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id, per_page=per_page, matched=(1 if matched else none)) }}">all</a>
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status='new', per_page=per_page, matched=(1 if matched else none)) }}">new</a>
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status='confirmed', per_page=per_page, matched=(1 if matched else none)) }}">confirmed</a>
-<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status='dismissed', per_page=per_page, matched=(1 if matched else none)) }}">dismissed</a>
-<span class="hint">|</span>
-{% if matched %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status=status, per_page=per_page) }}">show all results</a>{% else %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status=status, per_page=per_page, matched=1) }}">matched only</a>{% endif %}
-<form method="get" action="{{ url_for('ui.workspace_detail', wid=ws.id) }}" class="inline" autocomplete="off">
-{% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
-{% if matched %}<input type="hidden" name="matched" value="1">{% endif %}
-<label class="inline">show
-<select name="per_page" onchange="this.form.submit()">
-{% for size in page_sizes %}<option value="{{ size }}" {% if size == per_page %}selected{% endif %}>{{ size }}</option>{% endfor %}
-</select></label>
-</form>
-</div>
+{% elif tab == 'jobs' %}
 <table>
-<thead><tr><th>status</th><th>source</th><th>title</th><th>url</th><th>last seen</th><th></th></tr></thead>
-<tbody>
-{% for f in findings %}
-<tr>
-<td>{{ f.status }}</td>
-<td>{% set srcs = source_map.get(f.id, [f.source]) %}{{ srcs|join(', ') }}{% if srcs|length > 1 %} <span class="hint">({{ srcs|length }})</span>{% endif %}</td>
-<td><a href="{{ url_for('ui.finding_detail', fid=f.id) }}">{{ f.title or '(no title)' }}</a></td>
-<td class="mono">{{ f.url }}</td>
-<td>{{ f.last_seen[:19] }}</td>
-<td>
-<form method="post" action="{{ url_for('ui.finding_status', fid=f.id) }}" class="inline" autocomplete="off">
-<input type="hidden" name="next" value="{{ url_for('ui.workspace_detail', wid=ws.id, status=status, per_page=per_page, page=page, matched=(1 if matched else none)) }}">
-<button name="status" value="confirmed">confirm</button>
-<button name="status" value="dismissed" class="danger">dismiss</button>
-<button name="status" value="new">reset</button>
-</form>
-<form method="post" action="{{ url_for('ui.analyze_finding', fid=f.id) }}" class="inline" autocomplete="off"><button>analyze</button></form>
-</td>
-</tr>
-{% else %}
-<tr><td colspan="6">no findings</td></tr>
-{% endfor %}
-</tbody>
-</table>
-
-<div class="row">
-<span class="hint">page {{ page }} of {{ pages }}, {{ total }} findings</span>
-{% if page > 1 %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status=status, per_page=per_page, page=page-1, matched=(1 if matched else none)) }}">prev</a>{% endif %}
-{% if page < pages %}<a href="{{ url_for('ui.workspace_detail', wid=ws.id, status=status, per_page=per_page, page=page+1, matched=(1 if matched else none)) }}">next</a>{% endif %}
-</div>
-
-<h2>recent jobs</h2>
-<table>
-<thead><tr><th>id</th><th>status</th><th>trigger</th><th>created</th></tr></thead>
+<thead><tr><th>Run</th><th>What</th><th>Status</th><th class="num">Found</th><th>Started</th></tr></thead>
 <tbody>
 {% for j in jobs %}
+{% set st = (j.stats_json | default('{}', true)) | fromjson %}
 <tr>
-<td><a href="{{ url_for('ui.job_detail', jid=j.id) }}">{{ j.id }}</a></td>
-<td>{{ j.status }}</td>
-<td>{{ j.trigger }}</td>
-<td>{{ j.created_at[:19] }}</td>
+  <td><a href="{{ url_for('ui.job_detail', jid=j.id) }}">#{{ j.id }}</a></td>
+  <td>{{ j.label or j.trigger }} <span class="faint">{{ j.trigger }}</span></td>
+  <td>{% if j.status == 'running' %}<span class="live-dot"></span>{% endif %}{{ j.status }}</td>
+  <td class="num">{{ st.get('findings_new', 0) }} new / {{ st.get('hits', 0) }} hits</td>
+  <td class="hint num">{{ (j.started_at or j.created_at) | ts }}</td>
 </tr>
 {% else %}
-<tr><td colspan="4">none</td></tr>
+<tr><td colspan="5" class="empty">No runs yet.</td></tr>
 {% endfor %}
 </tbody>
 </table>
 
-{% if current_user.role == 'admin' %}
-<h2>danger zone</h2>
+{% elif tab == 'manage' %}
+<div class="cols">
 <div class="card">
-<p class="hint">Deleting this workspace permanently removes its watch terms, schedules, jobs, and all findings. This cannot be undone.</p>
-<form method="post" action="{{ url_for('ui.delete_workspace', wid=ws.id) }}" autocomplete="off">
-<label>type <strong>{{ ws.name }}</strong> to confirm<input name="confirm" autocomplete="off"></label>
-<button class="danger" type="submit">delete workspace</button>
-</form>
+  <h3>Export findings</h3>
+  <p class="hint" style="margin-top:0">Open and confirmed findings, highest score first, with matches, sources, and recommended actions.</p>
+  <div class="row">
+    <a class="btn" href="{{ url_for('ui.export_workspace', wid=ws.id, fmt='csv') }}">CSV</a>
+    <a class="btn" href="{{ url_for('ui.export_workspace', wid=ws.id, fmt='json') }}">JSON</a>
+    <a class="btn" href="{{ url_for('ui.export_workspace', wid=ws.id, fmt='defectdojo') }}">DefectDojo import</a>
+  </div>
+  <p class="hint">DefectDojo uses the Generic Findings Import format and skips info findings with no content match.</p>
+</div>
+{% if current_user.role == 'admin' %}
+<div class="card">
+  <h3>Purge findings</h3>
+  <p class="hint" style="margin-top:0">Deletes every finding, match, and analysis. Watch terms and schedules stay.</p>
+  <form method="post" action="{{ url_for('ui.purge_workspace', wid=ws.id) }}" class="row" autocomplete="off">
+    <input name="confirm" placeholder="type {{ ws.name }} to confirm">
+    <button class="danger" type="submit">Purge findings</button>
+  </form>
+  <h3 style="margin-top:20px">Delete workspace</h3>
+  <p class="hint" style="margin-top:0">Removes terms, schedules, runs, and findings permanently.</p>
+  <form method="post" action="{{ url_for('ui.delete_workspace', wid=ws.id) }}" class="row" autocomplete="off">
+    <input name="confirm" placeholder="type {{ ws.name }} to confirm">
+    <button class="danger" type="submit">Delete workspace</button>
+  </form>
+</div>
+{% endif %}
 </div>
 {% endif %}
 {% endblock %}

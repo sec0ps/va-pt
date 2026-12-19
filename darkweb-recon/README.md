@@ -1,88 +1,125 @@
 # darkweb-recon
 
-Tor-based dark web reconnaissance for authorized OSINT and VAPT engagements. Run manual searches from the CLI, or scheduled and on-demand content searches from a multi-user web console. Every fetch goes through a managed Tor instance with per-engagement stream isolation, across five onion search engines.
+darkweb-recon is Tor-based dark web reconnaissance for authorized OSINT and VAPT (vulnerability assessment and penetration testing) engagements. A multi-user web console runs targeted hunts and scheduled monitoring for client exposure, then scores and classifies what comes back so each result reads as something to act on. A CLI covers one-off searches. Every fetch goes through a managed Tor instance with a separate circuit per workspace and per source.
 
 ## Warning
 
-This tool fetches hostile content from onion services. Run it inside a dedicated research VM or a segmented network — the VM is the isolation boundary, not any wrapper around it. Do not run it on a host you care about. Deployment is `install.py` plus an optional systemd unit; there is no container image, by design (a container is packaging, not isolation).
+This tool fetches hostile content from onion services. Run it inside a dedicated research VM or a segmented network, because the VM is the isolation boundary and nothing wrapped around the tool replaces it. Do not run it on a host you care about. Deployment is `install.py` plus an optional systemd unit. There is no container image by design, because a container is packaging and does not isolate anything.
 
 ## How it works
 
-One console daemon starts Tor, a bounded worker pool, the APScheduler engine, and a waitress-served Flask console together. A search job queries the enabled engines over Tor, deduplicates hits per workspace on a content hash — collapsing the same URL across engines into a single finding — records which engine surfaced each result (provenance) separately from watch-term content matches, and files findings you triage as new, confirmed, or dismissed. A job that runs while Tor is down fails cleanly rather than hanging.
+One console daemon starts Tor, a bounded worker pool, the APScheduler engine and a waitress-served Flask console together. A run queries the selected sources in parallel. Each source gets its own Tor circuit and runs its queries one after another so no single engine gets hammered. Results are deduplicated per workspace on a normalized URL, so the same onion returned by three engines becomes one finding with three sources of provenance. Provenance records which source returned a URL for which query. It is kept separate from content matches, which record the watch terms actually found in the title, the snippet or the fetched page. A URL an engine returned for a query is not by itself evidence that the term is on the page.
 
-## Search sources
+Every run keeps its own result set, so a hunt's page shows what that hunt found even when most of the URLs were already known. A source that fails is counted and logged on the run page and the rest of the run continues. A run that starts while Tor is down still runs any source configured to go direct, and fails cleanly if none are.
 
-Five search engines, queried over Tor and deduplicated across engines:
+## Hunting and watching
 
-- **ahmia** — Ahmia, routed through Tor
-- **torch** — Torch onion (Ivory Search)
-- **excavator** — Excavator onion
-- **tor66** — Tor66 Deep Search
-- **onionlive** — onion.live "Deep Search"
+The hunt bar at the top of a workspace runs one query right away against every enabled search source, or against the sources you tick. It opens a run page that fills in as each source returns. All of the workspace's enabled watch terms still match against the hunt's results, so the credential and email extractors already in place catch whatever the hunt surfaces. Ticking "keep as a watch term" adds the query to the workspace so scheduled runs repeat it. Each watch term can also be run on its own from its row on the Watch terms tab.
 
-Admins enable, disable, or repoint any engine from the console. New engines are added as a plugin under `sources/`. Monitor sources (curated-source crawling) remain a plugin placeholder.
+The "Seed from a profile" form on the Watch terms tab turns a client profile into a full term set. A domain becomes a domain term, an `@domain` email term and an `@domain` credential term. An email address becomes an email term and a credential term. Names, executives, handles, product names, public IPs and card BINs (bank identification numbers) each become the matching term type. To look for exposure of yourself, create a personal workspace and seed it the same way.
+
+Schedules run every enabled term against the selected sources hourly, daily, weekly, monthly, on a custom interval or on a cron expression.
 
 ## Watch terms and matching
 
-A workspace holds watch terms. Terms with a value drive the search queries; every enabled term is then matched against the title, snippet, and (budgeted) fetched page body of each result, and matches are recorded on the finding. Provenance and content matches are kept separate: a URL an engine returned for a query is not, by itself, evidence the term appears on the page.
+Terms with a value drive the queries sent to sources. Every enabled term is then matched against the title, the snippet and the fetched page body of each result. Body fetches are capped per run by `body_match_cap`.
 
-Term types:
+- **literal** matches the exact phrase, case-insensitive. Multi-word values are sent to engines in quotes.
+- **any** matches each word of the value on word boundaries. It is sent unquoted for broad surfacing.
+- **regex** is a regular expression. It only matches results and is never sent to a source.
+- **domain, email, ipv4, ipv6, credential, card, btc, eth, hash** are entity extractors. With a value they match that value. Left blank they extract every value of their type. A credential term valued `@acme.com` matches every account on that domain.
 
-- **literal** — exact phrase, case-insensitive; sent to the engines quoted.
-- **any** — each word in the term matched on its own word boundaries; use it to catch any of several keywords where `literal` wants the whole phrase intact. Sent to the engines unquoted for broad surfacing.
-- **regex** — a regular expression.
-- **domain, email, ipv4, ipv6, credential, card, btc, eth, hash** — entity extractors. With a value they match that value; left blank they extract every value of their type from results.
+Credential and card matches are masked at rest by default. Set `CREDENTIAL_MASK=false` to unmask them.
 
-Credential and card matches are masked at rest by default (`CREDENTIAL_MASK=false` to unmask).
+## Scoring and response actions
+
+Every finding gets a category and a score from 0 to 100. The category is one of leak site, access broker, credential dump, market, forum, paste or other. A source can declare it (ransomware.live results are always leak sites) or keyword evidence in the title, snippet and page body decides it. The score comes from three things. The first is what matched, where credential pairs and card numbers weigh the most, then client email addresses, then the client's name or domain. A match on a blank extract-all term counts half because an email address on a page is not evidence about the client. The second is the category, where leak sites and access-broker offers weigh the most. The third is corroboration, which adds a little for each extra source that independently returned the URL. A finding with no content match stays below 20 because it is provenance only. A client-specific match on a leak site or in an access-broker offer is always critical.
+
+Severity bands are critical at 80 and above, high at 60, medium at 40, low at 20 and info below 20. Each finding page lists recommended response steps for its category and match types, and analysts can attach notes. Analyzing a site crawls more of it, matches every watch term again and recalculates the score.
+
+## Sources
+
+Built-in sources are queried over Tor.
+
+| Source | What it covers |
+| --- | --- |
+| ahmia | Ahmia's filtered onion index |
+| torch | Torch through its Ivory Search ajax endpoint |
+| excavator | Excavator, with its search form discovered at runtime |
+| tor66 | Tor66 Deep Search |
+| onionlive | onion.live Deep Search |
+| ransomwarelive | ransomware.live victim claims from ransomware and extortion data-leak sites. Disabled until configured. |
+
+Disabled template presets ship for Haystak, OnionLand Search, TorDex, a Torch mirror and Ahmia's onion service. Their addresses come from public 2026 directories. Probe each one before enabling it, because onion addresses and page markup change.
+
+General onion search engines index landing pages well. They rarely crawl forum threads or leak-site victim posts, and they never reach anything behind a login. Three source types cover that gap and are created from the Sources page with no code.
+
+**ransomware.live** answers whether a client has been posted to a leak site. Set a free PRO API key from my.ransomware.live, which permits business use. Without a key the source falls back to the keyless v2 API, which is personal-use only and rate limited to about one request a minute per endpoint. The source paces its own calls. It goes direct by default because the API is authenticated and its CDN (content delivery network) routinely challenges Tor exits.
+
+**Template** sources add any onion search engine or a board's own search. Give a search URL with `{q}` where the query goes, for example `{base}/search?q={q}`. Set the result target to `site` for a forum, paste site or market search so links on that host become findings. If the board requires an account, paste your own session cookie. Secrets are write-only in the console and are never rendered back. CSS selectors for the result container, link, title and snippet are optional because the fallback parser handles most engines.
+
+**URL watch** sources fetch a fixed list of pages on every full or scheduled run. Use them for a leak site's victim index, a board's newest-threads page, a paste feed or a vendor page. They can follow matching same-host links one level deep. Only pages that match a watch term become findings.
+
+New plugin types are one file under `sources/` with a `@register` decorator. The plugin declares its own label, endpoint, console fields and secrets, so the registry, database seed and console pick it up without other edits.
+
+## Exports and alerts
+
+The Export and manage tab on a workspace downloads CSV, JSON or DefectDojo Generic Findings Import JSON. Dismissed findings are left out. The DefectDojo export also skips info findings with no content match and carries the recommended actions in the mitigation field.
+
+Set `alert_webhook_url` under Settings to post each new finding at or above `alert_min_severity` to Slack, Teams or any endpoint that accepts JSON. The payload carries a `text` field plus structured fields. Each finding alerts once, and the webhook is called directly because it is the operator's own endpoint.
 
 ## Install
 
-Requires Linux with Python 3.9+ and apt for the dependency step.
+The tool requires Linux with Python 3.9 or newer and apt for the dependency step.
 
 ```
 cd va-pt/darkweb-recon
 python install.py
 ```
 
-It checks for the tor binary and venv support, apt-installs `tor` and `python3-venv` with a single sudo prompt if either is missing, builds `.venv`, installs the Python requirements, and creates `data/` and `tordata/`. It refuses to run as root so the venv stays owned by you; only the apt step elevates. Tor runs as a managed process, launched and supervised by the app.
+The installer checks for the tor binary and venv support. It apt-installs `tor` and `python3-venv` with a single sudo prompt if either is missing, builds a user-owned venv at `~/.cache/va-pt/venvs/darkweb-recon` (or under `VA_PT_VENV`), installs the Python requirements and creates `data/` and `tordata/`. The entry scripts re-exec themselves into that venv, so they are started with the system `python3`. It refuses to run as root so the venv stays owned by you, and only the apt step elevates. `data/` is kept at mode 0700 and the database at 0600 because they hold findings, source session cookies and API keys.
 
 ## Running
 
 Create the first admin and start the console.
 
 ```
-.venv/bin/python manage.py create-admin --username admin
-.venv/bin/python run.py
+python3 manage.py create-admin --username admin
+python3 run.py
 ```
 
-The console listens on `0.0.0.0:8080`. Run an ephemeral manual search that does not persist:
+The console listens on `0.0.0.0:8080`. Existing databases upgrade in place on start. Findings from before the scoring layer are scored at startup, and runs interrupted by a restart are marked failed.
+
+Tor port note. Installing the distro tor package starts a service on 9050 that collides with the managed instance. Free it with `sudo systemctl disable --now tor`, or set `TOR_SOCKS_PORT` and `TOR_CONTROL_PORT` to alternates.
+
+## Command line
+
+`search.py` runs an ephemeral search that is not persisted. It queries every enabled source in parallel by default and prints results scored with the console's rules. It attaches to the console's running Tor when the console is up.
 
 ```
-.venv/bin/python search.py --term "acme corp" --engagement acme
+python3 search.py --term "acme corp" --term acme.com --type literal
+python3 search.py --term acme.com --type domain --source ransomwarelive --source haystak --json
 ```
 
-Tor port note: installing the distro tor package starts a service on 9050 that collides with the managed instance. Free it with `sudo systemctl disable --now tor`, or set `TOR_SOCKS_PORT` / `TOR_CONTROL_PORT` to alternates.
-
-## Diagnosing a source
-
-`engine_probe.py` searches one or more engines in isolation over Tor and classifies each outcome — unreachable, reachable-but-empty, parser drift, or hits — so you can tell a dead onion apart from a zero-result query or a markup change. With the console up it attaches to the console's running Tor by default:
+`engine_probe.py` tests any configured source in isolation, enabled or not, and classifies the outcome as unreachable, reachable but empty, parser drift or hits. The console's Probe button on the Sources page runs the same check.
 
 ```
-.venv/bin/python engine_probe.py --term "wiki" --engine tor66 --engine ahmia
+python3 engine_probe.py --list
+python3 engine_probe.py --term "wiki" --engine tor66 --engine haystak
 ```
 
-Use `--tor-mode launch` to bring up its own Tor when the console is stopped, and `--connect-timeout` to give a slow onion more time before calling it dead.
+Use `--tor-mode launch` to bring up a separate Tor when the console is stopped, and `--connect-timeout` to give a slow onion more time before it is reported dead.
 
 ## Console workflow
 
-Admins manage users, workspaces, sources, terms, and schedules; operators are scoped to the workspaces they are assigned. Within a workspace you:
+Admins manage users, workspaces, sources, settings, terms and schedules. Operators are scoped to the workspaces assigned to them. Within a workspace you can do the following.
 
-- add, toggle, and **edit** watch terms in place (change the type or value without deleting and re-adding),
-- run a search on demand or on a schedule (hourly / daily / weekly / monthly, or a custom interval or cron),
-- triage findings (confirm / dismiss / reset) and filter to matched-only,
-- open a finding for its per-engine provenance, content matches, an on-demand same-onion analysis, and an inert HTML snapshot fetched server-side.
-
-The danger zone offers **purge workspace** (delete all findings and their analyses while keeping terms and schedules) and **delete workspace**, each behind a confirmation prompt.
+- Hunt for a specific value, or run a single watch term on its own.
+- Seed watch terms from a client or personal profile, and add, edit, toggle or delete them in place.
+- Schedule recurring runs.
+- Filter findings by severity, category, status, text and content matches, sort them by score or date, and confirm, dismiss or reset them one at a time or in bulk.
+- Open a finding for its score, recommended actions, content matches, provenance, source details, analyst notes, an on-demand same-host analysis and an inert HTML snapshot fetched server-side with the source's session cookie.
+- Export findings, purge all findings while keeping terms and schedules, or delete the workspace. Purge and delete each require typing the workspace name.
 
 ## Run as a service
 
@@ -94,14 +131,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now darkweb-recon
 ```
 
-The unit runs as your user, restarts on failure, and starts at boot. On stop it signals `run.py`, which tears down the scheduler, worker, and Tor. Watch it with `journalctl -u darkweb-recon -f`.
+The unit runs as your user, restarts on failure and starts at boot. On stop it signals `run.py`, which tears down the scheduler, the worker pool and Tor. Watch it with `journalctl -u darkweb-recon -f`.
 
 ## Management CLI
 
 ```
-.venv/bin/python manage.py create-admin --username admin
-.venv/bin/python manage.py create-user --username analyst --role operator
-.venv/bin/python manage.py list-users
-.venv/bin/python manage.py create-workspace --name acme --client "Acme Corp"
-.venv/bin/python manage.py assign --username analyst --workspace acme
+python3 manage.py create-admin --username admin
+python3 manage.py create-user --username analyst --role operator
+python3 manage.py list-users
+python3 manage.py create-workspace --name acme --client "Acme Corp"
+python3 manage.py assign --username analyst --workspace acme
 ```
