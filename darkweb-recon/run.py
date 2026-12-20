@@ -17,7 +17,8 @@
 # Purpose: Console daemon entry point for the darkweb recon subsystem. Bootstraps
 #          the venv, migrates the database, resolves the console listener (HTTPS
 #          on the Tailscale IP with the node certificate by default, failing
-#          closed), serves the console at once while Tor bootstraps in the
+#          closed), checks the console port and prompts for and saves a free one
+#          when it is taken, serves the console while Tor bootstraps in the
 #          background, and tears everything down on signal.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
@@ -47,6 +48,7 @@ install.bootstrap(system_deps=True)
 
 import logging
 import signal
+import socket
 import threading
 
 import db
@@ -74,6 +76,74 @@ def seed_admin(config):
 
 
 RENEW_INTERVAL = 12 * 3600
+
+
+def port_free(host, port):
+    """True when host:port can be bound the way the console server binds it."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+        sock.listen(1)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def next_free_port(host, start):
+    for candidate in range(start, min(start + 200, 65536)):
+        if port_free(host, candidate):
+            return candidate
+    return None
+
+
+def ensure_console_port(config, listener):
+    """Make sure the console port is free before anything else starts.
+
+    A taken port prompts for another one (offering the next free port as the
+    default) when run in a terminal, verifies it, and saves it as the
+    console_bind setting so later starts use it. Without a terminal (systemd)
+    it fails with the port to set instead of guessing.
+    """
+    host, port = listener["host"], listener["port"]
+    if port_free(host, port):
+        return listener
+    suggestion = next_free_port(host, max(port + 1, 1024)) or 8443
+    if not sys.stdin.isatty():
+        raise SystemExit("console port %d on %s is in use by another service; set a free port "
+                         "with CONSOLE_BIND=0.0.0.0:%d or on the Settings page (find the holder "
+                         "with: sudo ss -ltnp sport = :%d)" % (port, host, suggestion, port))
+    print("console port %d on %s is in use by another service "
+          "(see it with: sudo ss -ltnp sport = :%d)" % (port, host, port), file=sys.stderr)
+    while True:
+        try:
+            answer = input("port for the console [%d]: " % suggestion).strip()
+        except EOFError:
+            raise SystemExit("no port chosen, console not started")
+        if not answer:
+            chosen = suggestion
+        elif answer.isdigit() and 1 <= int(answer) <= 65535:
+            chosen = int(answer)
+        else:
+            print("enter a port number from 1 to 65535", file=sys.stderr)
+            continue
+        if chosen < 1024 and os.geteuid() != 0:
+            print("ports below 1024 need root, choose 1024 or higher", file=sys.stderr)
+            continue
+        if not port_free(host, chosen):
+            suggestion = next_free_port(host, chosen + 1) or suggestion
+            print("port %d is in use too" % chosen, file=sys.stderr)
+            continue
+        break
+    bind_host, _ = split_bind(config.console_bind)
+    db.set_setting("console_bind", "%s:%d" % (bind_host, chosen))
+    log.info("console port set to %d and saved as console_bind %s:%d", chosen, bind_host, chosen)
+    listener = dict(listener, port=chosen)
+    listener["url"] = listener["url"].rsplit(":", 1)[0] + ":%d" % chosen
+    return listener
 
 
 def resolve_listener(config):
@@ -141,7 +211,7 @@ def main():
         log.info("scored %d findings from before the intel layer", scored)
     config.refresh()
     seed_admin(config)
-    listener = resolve_listener(config)
+    listener = ensure_console_port(config, resolve_listener(config))
 
     # Tor bootstraps in the background so the console is reachable at once;
     # runs wait for it (job_tor_wait) and the overview shows its progress.

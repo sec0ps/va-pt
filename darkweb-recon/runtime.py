@@ -125,6 +125,8 @@ class TorManager:
                 self.controller.stop()
             except Exception:
                 pass
+            if self._stopping.is_set():
+                return  # shutting down, the interrupted bootstrap is not a failure
             log.error("tor bootstrap failed: %s", exc)
         finally:
             done.set()
@@ -133,7 +135,7 @@ class TorManager:
         delay = self.RETRY_MIN
         while not self._stopping.is_set():
             self._attempt()
-            if self._ready.is_set():
+            if self._ready.is_set() or self._stopping.is_set():
                 return
             log.info("retrying tor bootstrap in %ds", delay)
             if self._stopping.wait(delay):
