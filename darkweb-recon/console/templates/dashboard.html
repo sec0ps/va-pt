@@ -102,7 +102,7 @@ NOTICE: This toolkit is intended for authorized security testing only.
   <h2>Workspaces</h2>
   <div class="card" style="padding:4px 6px">
   <table>
-  <thead><tr><th>Workspace</th><th>Client</th><th class="num">Terms</th><th class="num">New</th><th class="num">High+</th></tr></thead>
+  <thead><tr><th>Workspace</th><th>Client</th><th class="num">Terms</th><th class="num">New</th><th class="num">High+</th>{% if current_user.role == 'admin' %}<th></th>{% endif %}</tr></thead>
   <tbody>
   {% for w in workspaces %}
   <tr>
@@ -111,9 +111,10 @@ NOTICE: This toolkit is intended for authorized security testing only.
     <td class="num">{{ w.terms }}</td>
     <td class="num">{{ w.open.new }}</td>
     <td class="num {{ 'sev-high' if w.open.hot }}">{{ w.open.hot }}</td>
+    {% if current_user.role == 'admin' %}<td class="actions-cell"><a class="btn btn-sm btn-ghost" href="{{ url_for('ui.workspace_detail', wid=w.id, tab='manage') }}#delete">Delete</a></td>{% endif %}
   </tr>
   {% else %}
-  <tr><td colspan="5" class="empty">No workspaces. {% if current_user.role == 'admin' %}Create one above, one per client or engagement.{% else %}Ask an admin to assign you one.{% endif %}</td></tr>
+  <tr><td colspan="6" class="empty">No workspaces. {% if current_user.role == 'admin' %}Create one above, one per client or engagement.{% else %}Ask an admin to assign you one.{% endif %}</td></tr>
   {% endfor %}
   </tbody>
   </table>

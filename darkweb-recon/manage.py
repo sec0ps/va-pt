@@ -16,9 +16,9 @@
 #
 # Purpose: Administrative CLI for the darkweb recon subsystem. Creates admins and
 #          operators, lists users, resets a user's password, deletes one user or
-#          purges every account while keeping workspaces and findings, creates
-#          workspaces and assigns operators to them, bootstrapping the runtime
-#          venv on first use.
+#          purges every account, lists, creates and deletes workspaces, and
+#          assigns operators to them, bootstrapping the runtime venv on first
+#          use.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -154,6 +154,31 @@ def cmd_create_workspace(args):
     return 0
 
 
+def cmd_list_workspaces(args):
+    _ensure()
+    for ws in db.list_workspaces():
+        print("%d\t%s\t%s" % (ws["id"], ws["name"], ws.get("client") or ""))
+    return 0
+
+
+def cmd_delete_workspace(args):
+    _ensure()
+    ws = db.get_workspace_by_name(args.name)
+    if ws is None:
+        print("no such workspace (see list-workspaces)")
+        return 1
+    if not args.yes:
+        print("this deletes workspace %s with its watch terms, schedules, runs, findings "
+              "and analyses" % ws["name"])
+        if input("type the workspace name to confirm: ").strip() != ws["name"]:
+            print("nothing deleted")
+            return 1
+    db.delete_workspace(ws["id"])
+    print("deleted workspace %s; restart a running console so its scheduler drops the "
+          "workspace's schedules" % ws["name"])
+    return 0
+
+
 def cmd_assign(args):
     _ensure()
     user = db.get_user_by_username(args.username)
@@ -204,6 +229,14 @@ def build_parser():
     workspace.add_argument("--name", required=True)
     workspace.add_argument("--client", default=None)
     workspace.set_defaults(func=cmd_create_workspace)
+
+    wslist = sub.add_parser("list-workspaces", help="list all workspaces")
+    wslist.set_defaults(func=cmd_list_workspaces)
+
+    wsdel = sub.add_parser("delete-workspace", help="delete a workspace and everything in it")
+    wsdel.add_argument("--name", required=True)
+    wsdel.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    wsdel.set_defaults(func=cmd_delete_workspace)
 
     assign = sub.add_parser("assign", help="assign a user to a workspace")
     assign.add_argument("--username", required=True)

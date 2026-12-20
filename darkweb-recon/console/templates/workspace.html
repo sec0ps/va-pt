@@ -324,7 +324,7 @@ NOTICE: This toolkit is intended for authorized security testing only.
     <input name="confirm" placeholder="type {{ ws.name }} to confirm">
     <button class="danger" type="submit">Purge findings</button>
   </form>
-  <h3 style="margin-top:20px">Delete workspace</h3>
+  <h3 style="margin-top:20px" id="delete">Delete workspace</h3>
   <p class="hint" style="margin-top:0">Removes terms, schedules, runs, and findings permanently.</p>
   <form method="post" action="{{ url_for('ui.delete_workspace', wid=ws.id) }}" class="row" autocomplete="off">
     <input name="confirm" placeholder="type {{ ws.name }} to confirm">
