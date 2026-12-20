@@ -17,8 +17,8 @@
 # Purpose: Console daemon entry point for the darkweb recon subsystem. Bootstraps
 #          the venv, migrates the database, resolves the console listener (HTTPS
 #          on the Tailscale IP with the node certificate by default, failing
-#          closed), then starts Tor, the worker pool, the scheduler, certificate
-#          renewal and the console, and tears them down on signal.
+#          closed), serves the console at once while Tor bootstraps in the
+#          background, and tears everything down on signal.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -131,6 +131,7 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    logging.getLogger("stem").setLevel(logging.WARNING)
     config = Config()
     config.ensure_dirs()
     db.init_db()
@@ -142,8 +143,10 @@ def main():
     seed_admin(config)
     listener = resolve_listener(config)
 
+    # Tor bootstraps in the background so the console is reachable at once;
+    # runs wait for it (job_tor_wait) and the overview shows its progress.
     tor = TorManager(config)
-    tor.start()
+    tor.start_async()
     fetcher = TorFetcher(tor.controller, config)
     registry = SourceRegistry(config)
     worker = Worker(config, tor, fetcher, registry)
@@ -170,7 +173,7 @@ def main():
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
 
-    log.info("console listening on %s (bound to %s:%d)", listener["url"],
+    log.info("console listening on %s (bound to %s port %d)", listener["url"],
              listener["host"], listener["port"])
     try:
         if server is not None:

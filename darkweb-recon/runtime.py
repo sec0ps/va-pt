@@ -14,10 +14,10 @@
 #          in accordance with the terms of the license.
 #
 # Purpose: Runtime managers for the darkweb recon subsystem: the managed Tor
-#          process supervisor, and the console's Tailscale TLS identity, which
-#          waits for the node, makes the running user the tailscale operator when
-#          needed, issues the node's Let's Encrypt certificate with tailscale
-#          cert into an owner-only directory, and renews it.
+#          supervisor, which bootstraps in the background with retry and backoff
+#          so the console serves at once, and the console's Tailscale TLS
+#          identity, which makes the running user the tailscale operator when
+#          needed, issues the node certificate with tailscale cert and renews it.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -67,42 +67,73 @@ import time
 from torctl import TorController, TorError, _privileged
 
 log = logging.getLogger("recon.tor")
+tls_log = logging.getLogger("recon.tls")
 
 
 class TorManager:
+    """Owns the managed tor for the console's lifetime.
+
+    start_async() bootstraps in a background thread so the console binds and
+    serves immediately; jobs block in wait_ready() for up to job_tor_wait. A
+    failed bootstrap is retried with backoff (30s doubling to 5 minutes) until it
+    succeeds or stop() is called, and every failure is logged with tor's
+    progress and last warning so a stall explains itself.
+    """
+
+    RETRY_MIN = 30
+    RETRY_MAX = 300
+
     def __init__(self, config):
         self.config = config
         self.controller = TorController(config)
         self._ready = threading.Event()
-        self._failed = False
+        self._stopping = threading.Event()
         self._error = None
+        self._attempts = 0
 
     def start(self):
-        self._run()
+        self._attempt()
+        if not self._ready.is_set():
+            raise TorError(self._error or "tor failed to start")
 
     def start_async(self):
-        thread = threading.Thread(target=self._run, name="tor-boot", daemon=True)
+        thread = threading.Thread(target=self._loop, name="tor-boot", daemon=True)
         thread.start()
 
-    def _run(self):
+    def _attempt(self):
+        self._attempts += 1
         try:
-            log.info("tor bootstrap starting")
+            log.info("tor bootstrap starting (attempt %d)", self._attempts)
             self.controller.start()
+            self._error = None
             self._ready.set()
             log.info("tor bootstrap complete")
         except Exception as exc:
-            self._failed = True
             self._error = str(exc)
+            try:
+                self.controller.stop()
+            except Exception:
+                pass
             log.error("tor bootstrap failed: %s", exc)
 
+    def _loop(self):
+        delay = self.RETRY_MIN
+        while not self._stopping.is_set():
+            self._attempt()
+            if self._ready.is_set():
+                return
+            log.info("retrying tor bootstrap in %ds", delay)
+            if self._stopping.wait(delay):
+                return
+            delay = min(self.RETRY_MAX, delay * 2)
+
     def wait_ready(self, timeout):
-        if self._failed:
-            raise TorError(self._error or "tor failed to start")
         if self._ready.wait(timeout):
             return
-        if self._failed:
-            raise TorError(self._error or "tor failed to start")
-        raise TorError("tor not ready after %s seconds" % timeout)
+        if self._error:
+            raise TorError("tor not ready: %s" % self._error)
+        raise TorError("tor still bootstrapping (%d%%) after %s seconds"
+                       % (self.controller.bootstrap_percent, timeout))
 
     def is_ready(self):
         return self._ready.is_set()
@@ -110,12 +141,17 @@ class TorManager:
     def status(self):
         if self._ready.is_set():
             return "ready"
-        if self._failed:
-            return "failed"
-        return "starting"
+        if self._error:
+            return "retrying"
+        return "bootstrapping %d%%" % self.controller.bootstrap_percent
 
     def stop(self):
+        self._stopping.set()
         self.controller.stop()
+        # A bootstrap still in progress has no process handle yet; end it too.
+        from torctl import _tor_pids_on, _reap_pid
+        for pid in _tor_pids_on(self.config.tor_data_dir):
+            _reap_pid(pid)
 
 
 class TailscaleError(Exception):
@@ -166,7 +202,7 @@ class TailscaleTLS:
             except TailscaleError as exc:
                 if self.binary is None or time.time() >= deadline:
                     raise
-                log.info("waiting for tailscale: %s", exc)
+                tls_log.info("waiting for tailscale: %s", exc)
             if time.time() >= deadline:
                 if state == "Running":
                     raise TailscaleError("tailscale is running but has no MagicDNS name or IPv4; "
@@ -220,7 +256,7 @@ class TailscaleTLS:
             raise TailscaleError("tailscale cert is refused for %s and the tailscale operator is "
                                  "already %s; run the console as %s, or change the operator with "
                                  "'sudo tailscale set --operator=%s'" % (user, current, current, user))
-        log.warning("allowing %s to request the tailscale certificate: sudo tailscale set "
+        tls_log.warning("allowing %s to request the tailscale certificate: sudo tailscale set "
                     "--operator=%s", user, user)
         try:
             proc = subprocess.run(_privileged([self.binary, "set", "--operator=%s" % user]),
@@ -249,7 +285,7 @@ class TailscaleTLS:
             os.chmod(self.key_file, 0o600)
         changed = self._fingerprint() != before
         if changed:
-            log.info("tailscale certificate for %s written to %s", self.dns_name, self.cert_dir)
+            tls_log.info("tailscale certificate for %s written to %s", self.dns_name, self.cert_dir)
         return changed
 
     @staticmethod

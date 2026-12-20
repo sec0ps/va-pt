@@ -69,7 +69,7 @@ NOTICE: This toolkit is intended for authorized security testing only.
   <div><b>{{ totals.new }}</b><span>awaiting triage</span></div>
   <div class="good"><b>{{ totals.confirmed }}</b><span>confirmed</span></div>
   {% if system %}
-  <div class="{{ 'good' if system.tor == 'ready' else ('bad' if system.tor == 'failed' else 'warn') }}"><b>{{ system.tor }}</b><span>Tor</span></div>
+  <div class="{{ 'good' if system.tor == 'ready' else ('bad' if system.tor in ('failed', 'retrying') else 'warn') }}"><b>{{ system.tor }}</b><span>Tor</span></div>
   <div><b>{{ system.running_jobs }}</b><span>running now, pool {{ system.pool_size }}</span></div>
   <div class="{{ '' if system.scheduler_running else 'warn' }}"><b>{{ system.scheduler_jobs }}</b><span>schedules {{ 'active' if system.scheduler_running else '(scheduler down)' }}</span></div>
   <div><b>{{ system.sources_enabled }}</b><span>sources enabled{% if not system.alerts %}, alerts off{% endif %}</span></div>

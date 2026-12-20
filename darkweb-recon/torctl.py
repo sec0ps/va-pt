@@ -15,10 +15,10 @@
 #
 # Purpose: Tor process lifecycle and control-port management for the darkweb
 #          recon subsystem. Launches a private managed tor on fixed ports with
-#          cookie-authenticated control for NEWNYM rotation, clears port
-#          conflicts by reaping its own orphans and stopping and disabling the
-#          distro tor service, and offers an attach-only controller for CLIs
-#          sharing the console's tor.
+#          cookie-authenticated control for NEWNYM rotation, enforces the
+#          bootstrap timeout on any thread, logs bootstrap progress and tor
+#          warnings, clears port conflicts, and offers an attach-only controller
+#          for CLIs.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -139,6 +139,7 @@ def _tor_pids() -> list:
     return out
 
 
+_BOOTSTRAP_RE = re.compile(r"Bootstrapped (\d+)%")
 _UNIT_RE = re.compile(r"/(tor(?:@[^/]+)?\.service)$")
 
 
@@ -262,6 +263,21 @@ def _our_orphan_tor_pids(data_dir: str) -> list:
     return matches
 
 
+def _tor_pids_on(data_dir: str) -> list:
+    """Our tor processes on data_dir, whoever their parent is."""
+    marker = os.path.abspath(data_dir)
+    out = []
+    for pid in _tor_pids():
+        try:
+            if os.stat("/proc/%d" % pid).st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        if marker in " ".join(_argv(pid)) or _holds_fd_under(pid, marker):
+            out.append(pid)
+    return out
+
+
 def _holds_fd_under(pid: int, directory: str) -> bool:
     """True if the process holds an open fd under `directory` (e.g. datadir lock)."""
     fd_dir = "/proc/%d/fd" % pid
@@ -305,6 +321,9 @@ class TorController:
         self._controller = None
         self._newnym_lock = threading.Lock()
         self._last_newnym = 0.0
+        self.bootstrap_percent = 0
+        self.bootstrap_summary = ""
+        self.last_warning = ""
 
     def _busy_ports(self) -> list:
         return [
@@ -388,6 +407,9 @@ class TorController:
             return
         data_dir = self.config.tor_data_dir
         os.makedirs(data_dir, exist_ok=True)
+        self.bootstrap_percent = 0
+        self.bootstrap_summary = ""
+        self.last_warning = ""
 
         self._ensure_ports_free()
 
@@ -401,16 +423,37 @@ class TorController:
         if self.config.tor_extra_config:
             tor_config.update(self.config.tor_extra_config)
 
+        # stem enforces its own launch timeout with SIGALRM, which only works on
+        # the main thread; the console bootstraps tor on a background thread, so
+        # the timeout is enforced here instead: a watchdog terminates the tor on
+        # our data directory, stem sees its stdout close, and launch raises.
+        timed_out = threading.Event()
+
+        def watchdog():
+            timed_out.set()
+            for pid in _tor_pids_on(data_dir):
+                _reap_pid(pid)
+
+        timer = threading.Timer(self.config.tor_bootstrap_timeout, watchdog)
+        timer.daemon = True
+        timer.start()
         try:
             self._process = stem.process.launch_tor_with_config(
                 config=tor_config,
                 tor_cmd=self.config.tor_cmd,
                 init_msg_handler=self._bootstrap_handler,
-                timeout=self.config.tor_bootstrap_timeout,
+                timeout=None,
                 take_ownership=True,
             )
         except OSError as exc:
-            raise TorError("failed to launch tor: %s" % exc)
+            if timed_out.is_set():
+                exc = "bootstrap timed out after %ss" % self.config.tor_bootstrap_timeout
+            hint = (" (stuck at %d%%: %s; last tor warning: %s)"
+                    % (self.bootstrap_percent, self.bootstrap_summary or "no progress",
+                       self.last_warning or "none"))
+            raise TorError("failed to launch tor: %s%s" % (exc, hint))
+        finally:
+            timer.cancel()
 
         try:
             self._controller = Controller.from_port(port=self.config.tor_control_port)
@@ -420,8 +463,20 @@ class TorController:
             raise TorError("control port setup failed: %s" % exc)
 
     def _bootstrap_handler(self, line):
-        if self.config.tor_verbose and "Bootstrapped" in line:
-            print("[tor] %s" % line)
+        # tor's own stdout until bootstrap completes. Progress lines log at info
+        # (tor_verbose); warnings and errors always log, because they are the
+        # only explanation when bootstrap stalls (clock skew, blocked network,
+        # unreachable guards, a bad torrc option).
+        text = line.split("] ", 1)[-1].strip()
+        match = _BOOTSTRAP_RE.search(line)
+        if match:
+            self.bootstrap_percent = int(match.group(1))
+            self.bootstrap_summary = text
+            if self.config.tor_verbose:
+                log.info("tor %s", text)
+        elif "[warn]" in line or "[err]" in line:
+            self.last_warning = text
+            log.warning("tor: %s", text)
 
     def new_identity(self, wait_for_guard=True):
         with self._newnym_lock:
