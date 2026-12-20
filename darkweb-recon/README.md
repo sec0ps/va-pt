@@ -149,6 +149,11 @@ The unit runs as your user, starts after `tailscaled`, restarts on failure and s
 python3 manage.py create-admin --username admin
 python3 manage.py create-user --username analyst --role operator
 python3 manage.py list-users
+python3 manage.py reset-password --username admin
+python3 manage.py delete-user --username analyst
+python3 manage.py purge-users
 python3 manage.py create-workspace --name acme --client "Acme Corp"
 python3 manage.py assign --username analyst --workspace acme
 ```
+
+`reset-password` prompts twice for the new password, so it stays out of shell history, and re-enables a disabled account. `purge-users` deletes every account after you type `purge` to confirm (`--yes` skips the prompt). Workspaces, findings and run history are kept, and the next step is `create-admin`.

@@ -15,8 +15,10 @@
 #          in accordance with the terms of the license.
 #
 # Purpose: Administrative CLI for the darkweb recon subsystem. Creates admins and
-#          operators, lists users, creates workspaces and assigns operators to
-#          them, bootstrapping the runtime venv on first use.
+#          operators, lists users, resets a user's password, deletes one user or
+#          purges every account while keeping workspaces and findings, creates
+#          workspaces and assigns operators to them, bootstrapping the runtime
+#          venv on first use.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -95,6 +97,53 @@ def cmd_list_users(args):
     return 0
 
 
+def cmd_reset_password(args):
+    _ensure()
+    user = db.get_user_by_username(args.username)
+    if user is None:
+        print("no such user (see list-users)")
+        return 1
+    password = args.password or getpass.getpass("new password for %s: " % args.username)
+    if not password:
+        print("password required")
+        return 1
+    if not args.password and getpass.getpass("again: ") != password:
+        print("passwords did not match")
+        return 1
+    db.set_user_password(user["id"], hash_password(password))
+    print("password reset for %s (account re-enabled)" % args.username)
+    return 0
+
+
+def cmd_delete_user(args):
+    _ensure()
+    user = db.get_user_by_username(args.username)
+    if user is None:
+        print("no such user (see list-users)")
+        return 1
+    db.delete_user(user["id"])
+    print("deleted user %s" % args.username)
+    return 0
+
+
+def cmd_purge_users(args):
+    _ensure()
+    users = db.list_users()
+    if not users:
+        print("no users to purge")
+        return 0
+    if not args.yes:
+        print("this deletes %d account(s): %s" % (len(users), ", ".join(u["username"] for u in users)))
+        print("workspaces, findings and history are kept")
+        if input("type purge to confirm: ").strip() != "purge":
+            print("nothing deleted")
+            return 1
+    removed = db.delete_all_users()
+    print("deleted %d account(s); create a new admin with: python3 manage.py create-admin "
+          "--username <name>" % removed)
+    return 0
+
+
 def cmd_create_workspace(args):
     _ensure()
     if db.get_workspace_by_name(args.name):
@@ -137,6 +186,19 @@ def build_parser():
 
     listing = sub.add_parser("list-users", help="list all users")
     listing.set_defaults(func=cmd_list_users)
+
+    reset = sub.add_parser("reset-password", help="set a new password for a user")
+    reset.add_argument("--username", required=True)
+    reset.add_argument("--password", help="omit to be prompted (keeps it out of shell history)")
+    reset.set_defaults(func=cmd_reset_password)
+
+    delete = sub.add_parser("delete-user", help="delete one user")
+    delete.add_argument("--username", required=True)
+    delete.set_defaults(func=cmd_delete_user)
+
+    purge = sub.add_parser("purge-users", help="delete every user account")
+    purge.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    purge.set_defaults(func=cmd_purge_users)
 
     workspace = sub.add_parser("create-workspace", help="create a workspace")
     workspace.add_argument("--name", required=True)

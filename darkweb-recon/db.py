@@ -347,6 +347,23 @@ def count_users():
         return conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
 
 
+def set_user_password(user_id, password_hash):
+    with connection() as conn:
+        conn.execute("UPDATE users SET password_hash = ?, active = 1 WHERE id = ?",
+                     (password_hash, user_id))
+
+
+def delete_user(user_id):
+    # memberships cascade; workspaces, jobs and findings keep their history
+    with connection() as conn:
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+
+def delete_all_users():
+    with connection() as conn:
+        return conn.execute("DELETE FROM users").rowcount
+
+
 def set_user_active(user_id, active):
     with connection() as conn:
         conn.execute("UPDATE users SET active = ? WHERE id = ?", (1 if active else 0, user_id))

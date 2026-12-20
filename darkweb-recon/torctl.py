@@ -419,6 +419,10 @@ class TorController:
             "DataDirectory": data_dir,
             "CookieAuthentication": "1",
             "AvoidDiskWrites": "1",
+            # tor records "Dormant 1" in its state file after a day without
+            # client traffic and resumes dormant on the next start, sitting at
+            # "Bootstrapped 0%" forever. Every start of the console is activity.
+            "DormantCanceledByStartup": "1",
         }
         if self.config.tor_extra_config:
             tor_config.update(self.config.tor_extra_config)
@@ -491,6 +495,15 @@ class TorController:
                     time.sleep(guard - elapsed)
             self._controller.signal(stem.Signal.NEWNYM)
             self._last_newnym = time.time()
+
+    def wake(self):
+        """Bring tor out of dormant mode (it goes dormant after a day with no
+        client traffic). Cheap and harmless when it is already active."""
+        if self._controller is not None:
+            try:
+                self._controller.signal(stem.Signal.ACTIVE)
+            except Exception as exc:
+                log.debug("tor wake signal failed: %s", exc)
 
     def is_running(self):
         return self._process is not None and self._process.poll() is None

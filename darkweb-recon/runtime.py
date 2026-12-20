@@ -144,6 +144,8 @@ class TorManager:
 
     def wait_ready(self, timeout):
         if self._ready.wait(timeout):
+            # A console idle for a day lets tor go dormant; wake it before a run.
+            self.controller.wake()
             return
         if self._error:
             raise TorError("tor not ready: %s" % self._error)
