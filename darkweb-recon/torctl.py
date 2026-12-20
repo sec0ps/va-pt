@@ -472,11 +472,13 @@ class TorController:
         if match:
             self.bootstrap_percent = int(match.group(1))
             self.bootstrap_summary = text
-            if self.config.tor_verbose:
-                log.info("tor %s", text)
-        elif "[warn]" in line or "[err]" in line:
+        if "[warn]" in line or "[err]" in line:
             self.last_warning = text
             log.warning("tor: %s", text)
+        elif self.config.tor_verbose:
+            # Every notice line during bootstrap: a stall is usually explained
+            # by one (clock, guard selection, directory fetch, network state).
+            log.info("tor: %s", text)
 
     def new_identity(self, wait_for_guard=True):
         with self._newnym_lock:

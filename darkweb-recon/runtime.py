@@ -102,8 +102,19 @@ class TorManager:
 
     def _attempt(self):
         self._attempts += 1
+        done = threading.Event()
+        started = time.time()
+
+        def progress():
+            while not done.wait(30):
+                log.info("tor still bootstrapping after %ds at %d%% (%s)",
+                         time.time() - started, self.controller.bootstrap_percent,
+                         self.controller.bootstrap_summary or "no progress reported")
+
+        threading.Thread(target=progress, name="tor-progress", daemon=True).start()
         try:
-            log.info("tor bootstrap starting (attempt %d)", self._attempts)
+            log.info("tor bootstrap starting (attempt %d, timeout %ss)", self._attempts,
+                     self.config.tor_bootstrap_timeout)
             self.controller.start()
             self._error = None
             self._ready.set()
@@ -115,6 +126,8 @@ class TorManager:
             except Exception:
                 pass
             log.error("tor bootstrap failed: %s", exc)
+        finally:
+            done.set()
 
     def _loop(self):
         delay = self.RETRY_MIN
