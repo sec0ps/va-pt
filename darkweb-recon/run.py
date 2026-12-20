@@ -57,7 +57,7 @@ from fetch import TorFetcher
 from sources.registry import SourceRegistry
 from worker import Worker
 from scheduler import Scheduler
-from console.app import create_app, serve, split_bind, TLSServer
+from console.app import create_app, split_bind, TLSServer, PlainServer, PortInUse
 from console.auth import hash_password
 
 log = logging.getLogger("recon")
@@ -156,10 +156,19 @@ def main():
     secure = listener["mode"] != "off"
     app = create_app(config, worker, scheduler, secure=secure)
     stop_event = threading.Event()
-    server = None
     if secure:
         server = TLSServer(app, listener["host"], listener["port"],
                            listener["cert"], listener["key"])
+    else:
+        server = PlainServer(app, listener["host"], listener["port"])
+    try:
+        server.bind()  # bind before reporting, so "listening" is only logged when true
+    except PortInUse as exc:
+        scheduler.shutdown()
+        worker.shutdown()
+        tor.stop()
+        raise SystemExit("console not started: %s" % exc)
+    if secure:
         start_renewal(listener, server, stop_event)
 
     def handle_stop(signum, frame):
@@ -176,10 +185,7 @@ def main():
     log.info("console listening on %s (bound to %s port %d)", listener["url"],
              listener["host"], listener["port"])
     try:
-        if server is not None:
-            server.run()
-        else:
-            serve(app, "%s:%d" % (listener["host"], listener["port"]))
+        server.run()
     finally:
         stop_event.set()
         scheduler.shutdown()

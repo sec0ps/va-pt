@@ -313,7 +313,7 @@ def summary():
     print("")
     print("start the console")
     print("    python3 run.py")
-    print("    then open https://<this node's MagicDNS name>:8080 from any device on the tailnet")
+    print("    then open https://<this node's MagicDNS name>:8443 from any device on the tailnet")
     print("    (one-time setup: enable HTTPS certificates for the tailnet in the Tailscale admin")
     print("    console under DNS, and run: sudo tailscale set --operator=$USER)")
     print("")

@@ -15,9 +15,10 @@
 #
 # Purpose: Flask app factory and console server for the darkweb recon subsystem.
 #          Injects the signed-in user and visible workspaces into every page,
-#          serves plain HTTP with waitress or HTTPS with cheroot on a TLS 1.2+
-#          context that reloads renewed certificates live, and sets Secure
-#          session cookies and HSTS under TLS.
+#          binds before reporting and fails clearly on a taken port, serves plain
+#          HTTP with waitress or HTTPS with cheroot on a TLS 1.2+ context that
+#          reloads renewed certificates live, and sets Secure cookies and HSTS
+#          under TLS.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -100,24 +101,57 @@ def split_bind(bind):
     host, _, port = (bind or "").rpartition(":")
     if not port.isdigit():
         host, port = bind, ""
-    return host or "0.0.0.0", int(port or "8080")
+    return host or "0.0.0.0", int(port or "8443")
 
 
-def serve(app, bind):
-    """Plain HTTP with waitress (console_tls off)."""
-    from waitress import serve as waitress_serve
+class PortInUse(Exception):
+    pass
 
-    host, port = split_bind(bind)
-    waitress_serve(app, host=host, port=port)
+
+def _bind_error(host, port, exc):
+    return PortInUse("cannot listen on %s:%d (%s); another service holds the port -- find it "
+                     "with 'sudo ss -ltnp sport = :%d' and stop it, or move the console with "
+                     "CONSOLE_BIND=0.0.0.0:<port>" % (host, port, exc, port))
+
+
+class PlainServer:
+    """Plain HTTP with waitress (console_tls off). Binds in bind(), serves in run()."""
+
+    def __init__(self, app, host, port):
+        self.app, self.host, self.port = app, host, port
+        self.server = None
+
+    def bind(self):
+        from waitress import create_server
+        try:
+            self.server = create_server(self.app, host=self.host, port=self.port)
+        except OSError as exc:
+            raise _bind_error(self.host, self.port, exc)
+
+    def run(self):
+        if self.server is None:
+            self.bind()
+        try:
+            self.server.run()
+        except (KeyboardInterrupt, SystemExit):
+            self.stop()
+            raise
+
+    def stop(self):
+        try:
+            self.server.close()
+        except Exception:
+            pass
 
 
 class TLSServer:
-    """HTTPS with cheroot. Blocks in run() until stop() or a signal."""
+    """HTTPS with cheroot. Binds in bind(), blocks in run() until stop() or a signal."""
 
     def __init__(self, app, host, port, cert_file, key_file, threads=16):
         from cheroot import wsgi
         from cheroot.ssl.builtin import BuiltinSSLAdapter
 
+        self.host, self.port = host, port
         self.cert_file = cert_file
         self.key_file = key_file
         self.server = wsgi.Server((host, port), app, numthreads=threads,
@@ -126,13 +160,21 @@ class TLSServer:
         adapter.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.server.ssl_adapter = adapter
 
+    def bind(self):
+        try:
+            self.server.prepare()
+        except OSError as exc:
+            raise _bind_error(self.host, self.port, exc)
+
     def reload(self):
         self.server.ssl_adapter.context.load_cert_chain(self.cert_file, self.key_file)
         log.info("console certificate reloaded")
 
     def run(self):
+        if not getattr(self.server, "ready", False):
+            self.bind()
         try:
-            self.server.start()
+            self.server.serve()
         except (KeyboardInterrupt, SystemExit):
             self.stop()
             raise

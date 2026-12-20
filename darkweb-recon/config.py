@@ -108,7 +108,7 @@ SETTINGS = [
     {"name": "tor_verbose", "env": "TOR_VERBOSE", "type": "bool",
      "default": True, "group": "restart", "label": "tor verbose logging"},
     {"name": "console_bind", "env": "CONSOLE_BIND", "type": "str",
-     "default": "0.0.0.0:8080", "group": "restart",
+     "default": "0.0.0.0:8443", "group": "restart",
      "label": "console bind address (tailscale mode uses only the port)"},
     {"name": "console_tls", "env": "CONSOLE_TLS", "type": "choice",
      "options": ["tailscale", "files", "off"], "default": "tailscale", "group": "restart",
