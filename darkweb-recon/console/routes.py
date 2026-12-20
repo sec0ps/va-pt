@@ -241,7 +241,7 @@ def workspace_detail(wid):
     if tab not in TABS:
         tab = "findings"
     f = {
-        "status": request.args.get("status") or None,
+        "status": request.args.get("status") or "open",
         "matched": request.args.get("matched") in ("1", "true", "yes", "on"),
         "severity": request.args.get("severity") or None,
         "category": request.args.get("category") or None,
@@ -269,7 +269,8 @@ def workspace_detail(wid):
                                 f["severity"], f["category"], f["q"], f["sort"])
     ids = [x["id"] for x in findings]
     # query args that keep the current filter when paging / changing one control
-    keep = {k: v for k, v in (("status", f["status"]), ("severity", f["severity"]),
+    keep = {k: v for k, v in (("status", f["status"] if f["status"] != "open" else None),
+                              ("severity", f["severity"]),
                               ("category", f["category"]), ("q", f["q"]),
                               ("sort", f["sort"] if f["sort"] != "score" else None),
                               ("matched", 1 if f["matched"] else None),
@@ -597,7 +598,11 @@ def bulk_status(wid):
             if finding and finding["workspace_id"] == wid:
                 db.set_finding_status(fid, status)
                 changed += 1
-        flash("%d findings marked %s" % (changed, status), "ok")
+        if status == "dismissed":
+            flash("%d findings dismissed and hidden; they stay out of the list and exports and "
+                  "will not come back as new. See them under status: dismissed." % changed, "ok")
+        else:
+            flash("%d findings marked %s" % (changed, status), "ok")
     return redirect(request.form.get("next") or _ws_url(wid))
 
 
@@ -656,7 +661,13 @@ def finding_status(fid):
         flash("invalid status", "error")
     else:
         db.set_finding_status(fid, status)
-    return redirect(request.form.get("next") or _ws_url(finding["workspace_id"]))
+        if status == "dismissed":
+            flash("finding dismissed and hidden from the list; see it under status: dismissed",
+                  "ok")
+    nxt = request.form.get("next") or ""
+    if status == "dismissed" and nxt.startswith(url_for("ui.finding_detail", fid=fid)):
+        nxt = ""  # nothing left to look at on a dismissed finding's own page
+    return redirect(nxt or _ws_url(finding["workspace_id"]))
 
 
 @ui.route("/findings/<int:fid>/notes", methods=["POST"])

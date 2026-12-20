@@ -814,7 +814,10 @@ def _finding_filters(workspace_id, status=None, matched=False, severity=None,
                      category=None, text=None):
     where = ["workspace_id = ?"]
     params = [workspace_id]
-    if status:
+    # "open" (the console default) hides dismissed findings; "all" shows every one.
+    if status == "open":
+        where.append("status != 'dismissed'")
+    elif status and status != "all":
         where.append("status = ?")
         params.append(status)
     if matched:

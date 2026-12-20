@@ -91,8 +91,8 @@ NOTICE: This toolkit is intended for authorized security testing only.
     {% for c in categories %}<option value="{{ c }}" {{ 'selected' if f.category == c }}>{{ c | catlabel }}</option>{% endfor %}
   </select>
   <select name="status" aria-label="status">
-    <option value="">open and dismissed</option>
-    {% for st in ('new', 'confirmed', 'dismissed') %}<option value="{{ st }}" {{ 'selected' if f.status == st }}>{{ st }}</option>{% endfor %}
+    <option value="">open (new and confirmed)</option>
+    {% for st in ('new', 'confirmed', 'dismissed', 'all') %}<option value="{{ st }}" {{ 'selected' if f.status == st }}>{{ st }}</option>{% endfor %}
   </select>
   <select name="sort" aria-label="sort">
     <option value="score" {{ 'selected' if f.sort == 'score' }}>highest score</option>
@@ -111,6 +111,7 @@ NOTICE: This toolkit is intended for authorized security testing only.
   <button name="status" value="dismissed" class="btn-sm danger">Dismiss</button>
   <button name="status" value="new" class="btn-sm">Reset to new</button>
   <span class="spacer"></span>
+  {% if counts.get('dismissed') and f.status != 'dismissed' %}<a class="hint" href="{{ url_for('ui.workspace_detail', wid=ws.id, status='dismissed') }}">{{ counts['dismissed'] }} dismissed</a>&nbsp;&nbsp;{% endif %}
   <span class="hint hide-sm">{% for s in severities if sev_counts.get(s) %}<span class="sev {{ s | sevclass }}">{{ sev_counts[s] }} {{ s }}</span>&nbsp;&nbsp;{% endfor %}</span>
 </form>
 
@@ -142,7 +143,7 @@ NOTICE: This toolkit is intended for authorized security testing only.
 </tr>
 {% else %}
 <tr><td colspan="7" class="empty">
-  {% if keep %}No findings match these filters.{% elif not terms %}No watch terms yet. Hunt above, or seed the workspace from a client profile on the Watch terms tab.{% else %}No findings yet. Run all terms, or hunt for something specific above.{% endif %}
+  {% if f.status == 'dismissed' %}No dismissed findings.{% elif keep %}No findings match these filters.{% elif not terms %}No watch terms yet. Hunt above, or seed the workspace from a client profile on the Watch terms tab.{% else %}No findings yet. Run all terms, or hunt for something specific above.{% endif %}
 </td></tr>
 {% endfor %}
 </tbody>

@@ -135,7 +135,7 @@ Admins manage users, workspaces, sources, settings, terms and schedules. Operato
 - Hunt for a specific value, or run a single watch term on its own.
 - Seed watch terms from a client or personal profile, and add, edit, toggle or delete them in place.
 - Schedule recurring runs.
-- Filter findings by severity, category, status, text and content matches, sort them by score or date, and confirm, dismiss or reset them one at a time or in bulk.
+- Filter findings by severity, category, status, text and content matches, sort them by score or date, and confirm, dismiss or reset them one at a time or in bulk. Dismissing takes a finding out of the list and out of exports. It is kept in the database so the next run recognizes the URL and does not bring it back as new. The status filter's dismissed option shows them again, with a Restore button on each.
 - Open a finding for its score, recommended actions, content matches, provenance, source details, analyst notes, an on-demand same-host analysis and an inert HTML snapshot fetched server-side with the source's session cookie.
 - Export findings, purge all findings while keeping terms and schedules, or delete the workspace. Purge and delete each require typing the workspace name.
 
