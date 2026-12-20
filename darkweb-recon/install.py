@@ -282,6 +282,8 @@ WorkingDirectory=%(root)s
 # Root-run (+, - ignores absent units): keep the distro tor service off so the
 # console's own managed tor is the only tor on the box.
 ExecStartPre=+-/bin/systemctl disable --now tor.service tor@default.service
+# Let the service user request the node's Tailscale certificate without root.
+ExecStartPre=+-/bin/sh -c 'command -v tailscale >/dev/null && tailscale set --operator=%(user)s'
 ExecStart=%(python)s run.py
 Restart=on-failure
 RestartSec=5

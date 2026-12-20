@@ -15,9 +15,9 @@
 #
 # Purpose: Runtime managers for the darkweb recon subsystem: the managed Tor
 #          process supervisor, and the console's Tailscale TLS identity, which
-#          waits for the node, issues its Let's Encrypt certificate with
-#          tailscale cert into an owner-only directory, and renews it without
-#          changing tailscaled configuration.
+#          waits for the node, makes the running user the tailscale operator when
+#          needed, issues the node's Let's Encrypt certificate with tailscale
+#          cert into an owner-only directory, and renews it.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -45,12 +45,17 @@ tailscaled issue the node's Let's Encrypt certificate with ``tailscale cert``
 into ``data/tls`` (directory 0700, key 0600). ``tailscale cert`` reuses its
 cached certificate until renewal is due, so calling it again is cheap; the
 console calls it twice a day and reloads the TLS context when the files change.
-Nothing here changes tailscaled configuration. Failures carry the exact fix:
-HTTPS certificates disabled for the tailnet, or a non-root user that is not the
-tailscale operator.
+
+``tailscale cert`` needs root or the tailscale operator. When it is refused for
+a non-root user and no other operator is set, the console makes the running user
+the operator with ``sudo tailscale set --operator=<user>`` (prompting when run
+in a terminal) and retries once. An operator that is already a different user is
+never replaced. Other failures carry the exact fix, such as HTTPS certificates
+being disabled for the tailnet.
 """
 
 import os
+import pwd
 import json
 import shutil
 import hashlib
@@ -59,7 +64,7 @@ import threading
 import subprocess
 import time
 
-from torctl import TorController, TorError
+from torctl import TorController, TorError, _privileged
 
 log = logging.getLogger("recon.tor")
 
@@ -188,6 +193,45 @@ class TailscaleTLS:
                 return None
         return digest.hexdigest()
 
+    def _cert(self):
+        return self._run(["cert", "--cert-file", self.cert_file, "--key-file", self.key_file,
+                          self.dns_name], timeout=180)
+
+    @staticmethod
+    def _denied(proc):
+        low = (proc.stderr + proc.stdout).lower()
+        return "access denied" in low or "permission" in low or "operator" in low
+
+    def _current_operator(self):
+        proc = self._run(["debug", "prefs"], timeout=20)
+        if proc.returncode != 0:
+            return None
+        try:
+            return json.loads(proc.stdout).get("OperatorUser") or ""
+        except ValueError:
+            return None
+
+    def grant_operator(self):
+        """Make the running user the tailscale operator so it can request the node
+        certificate without root. Never replaces a different existing operator."""
+        user = pwd.getpwuid(os.getuid()).pw_name
+        current = self._current_operator()
+        if current and current != user:
+            raise TailscaleError("tailscale cert is refused for %s and the tailscale operator is "
+                                 "already %s; run the console as %s, or change the operator with "
+                                 "'sudo tailscale set --operator=%s'" % (user, current, current, user))
+        log.warning("allowing %s to request the tailscale certificate: sudo tailscale set "
+                    "--operator=%s", user, user)
+        try:
+            proc = subprocess.run(_privileged([self.binary, "set", "--operator=%s" % user]),
+                                  capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TailscaleError("could not set the tailscale operator: %s" % exc)
+        if proc.returncode != 0:
+            raise TailscaleError("could not make %s the tailscale operator (%s); run once: "
+                                 "sudo tailscale set --operator=%s"
+                                 % (user, (proc.stderr or proc.stdout).strip() or "sudo refused", user))
+
     def ensure_cert(self):
         """Fetch or renew the node certificate. Returns True when the files changed."""
         if not self.dns_name:
@@ -195,8 +239,10 @@ class TailscaleTLS:
         os.makedirs(self.cert_dir, exist_ok=True)
         os.chmod(self.cert_dir, 0o700)
         before = self._fingerprint()
-        proc = self._run(["cert", "--cert-file", self.cert_file, "--key-file", self.key_file,
-                          self.dns_name], timeout=180)
+        proc = self._cert()
+        if proc.returncode != 0 and self._denied(proc) and os.geteuid() != 0:
+            self.grant_operator()
+            proc = self._cert()
         if proc.returncode != 0:
             raise TailscaleError(self._explain(proc.stderr.strip() or proc.stdout.strip()))
         if os.path.exists(self.key_file):
@@ -209,10 +255,11 @@ class TailscaleTLS:
     @staticmethod
     def _explain(message):
         low = message.lower()
+        first = message.splitlines()[0] if message else "no output"
         if "access denied" in low or "permission" in low or "operator" in low:
             return ("tailscale cert was refused for this user (%s); allow it once with "
-                    "'sudo tailscale set --operator=$USER'" % message)
+                    "'sudo tailscale set --operator=$USER'" % first)
         if "https" in low or "not support" in low or "not enabled" in low:
             return ("tailscale cert failed (%s); enable HTTPS certificates for the tailnet in the "
-                    "Tailscale admin console under DNS" % message)
-        return "tailscale cert failed: %s" % message
+                    "Tailscale admin console under DNS" % first)
+        return "tailscale cert failed: %s" % first
