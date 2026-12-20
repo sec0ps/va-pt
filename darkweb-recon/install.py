@@ -142,6 +142,12 @@ def ensure_system_deps():
         fail("system package install failed, install %s manually then re-run" % " ".join(needed))
     if shutil.which("tor") is None:
         fail("tor still not on PATH after install")
+    if "tor" in needed:
+        # apt enables and starts the distro tor service; this tool only runs its
+        # own managed tor while the console runs, so turn the service off.
+        say("disabling the distro tor service, darkweb-recon runs its own tor")
+        subprocess.call(prefix + ["systemctl", "disable", "--now", "tor.service",
+                                  "tor@default.service"])
     if not venv_supported():
         fail("venv support still missing after install")
     say("system packages ready")
@@ -164,12 +170,8 @@ def warn_tor_conflict():
         return
     ports = " and ".join(str(p) for p in conflicts)
     print("")
-    print("warning port %s already in use, likely the distro tor service" % ports)
-    print("the app launches its own managed tor and will collide")
-    print("either free it")
-    print("    sudo systemctl disable --now tor")
-    print("or run with alternate ports")
-    print("    export TOR_SOCKS_PORT=9060 TOR_CONTROL_PORT=9061")
+    print("note port %s already in use, likely the distro tor service" % ports)
+    print("run.py stops and disables it on first start (setting tor_stop_conflicts)")
 
 
 def venv_python():
@@ -277,6 +279,9 @@ Wants=network-online.target
 Type=simple
 User=%(user)s
 WorkingDirectory=%(root)s
+# Root-run (+, - ignores absent units): keep the distro tor service off so the
+# console's own managed tor is the only tor on the box.
+ExecStartPre=+-/bin/systemctl disable --now tor.service tor@default.service
 ExecStart=%(python)s run.py
 Restart=on-failure
 RestartSec=5

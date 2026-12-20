@@ -100,7 +100,7 @@ Two one-time steps are needed on the tailnet and the box. Enable HTTPS certifica
 
 Existing databases upgrade in place on start. Findings from before the scoring layer are scored at startup, and runs interrupted by a restart are marked failed.
 
-Tor port note. Installing the distro tor package starts a service on 9050 that collides with the managed instance. Free it with `sudo systemctl disable --now tor`, or set `TOR_SOCKS_PORT` and `TOR_CONTROL_PORT` to alternates.
+The console runs its own Tor and only while it is running. Nothing else in the toolkit uses Tor. Installing the distro tor package starts a system service on ports 9050 and 9051, so `install.py` disables that service right after installing the package. If the console finds the system service holding the ports anyway, it stops and disables it with `systemctl disable --now tor` (through sudo when not root) and carries on. A leftover Tor from a crashed run, or one started by hand under your user, is terminated. Any other process on those ports is left alone and the console refuses to start with the holder named. Set `tor_stop_conflicts` to false to turn this off, or move the console to other ports with `TOR_SOCKS_PORT` and `TOR_CONTROL_PORT`.
 
 ## Command line
 
@@ -141,7 +141,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now darkweb-recon
 ```
 
-The unit runs as your user, starts after `tailscaled`, restarts on failure and starts at boot. On stop it signals `run.py`, which tears down the scheduler, the worker pool and Tor. Watch it with `journalctl -u darkweb-recon -f`.
+The unit runs as your user, starts after `tailscaled`, restarts on failure and starts at boot. Before each start it disables the distro tor service as root, so the console's Tor is the only one on the box. On stop it signals `run.py`, which tears down the scheduler, the worker pool and Tor. Watch it with `journalctl -u darkweb-recon -f`.
 
 ## Management CLI
 
