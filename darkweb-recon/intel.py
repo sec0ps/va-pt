@@ -14,10 +14,10 @@
 #          in accordance with the terms of the license.
 #
 # Purpose: Finding intelligence for the darkweb recon subsystem: classifies
-#          findings by category, scores them 0-100 into severity bands from match
-#          types, category and corroboration, supplies recommended response
-#          actions, exports CSV, JSON and DefectDojo Generic Findings Import
-#          JSON, and posts webhook alerts for new findings above a threshold.
+#          findings, scores them into severity bands, supplies recommended
+#          actions, prunes stale matches at start, exports CSV, JSON and
+#          DefectDojo JSON with the latest evidence hashes, and posts webhook
+#          alerts for new findings above a threshold.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -231,6 +231,24 @@ def recompute(finding_id, body=""):
     return finding
 
 
+def prune_invalid_matches():
+    """Delete stored matches the current matchers could not have produced (left
+    by older matcher versions) and re-score the findings they belonged to.
+    Runs at service start. Returns the number of matches removed."""
+    import matching
+    touched, removed = set(), 0
+    for m in db.list_all_matches():
+        term_value = m["term_value"] if m["term_id"] is not None else None
+        if matching.match_still_valid(m["term_type"], term_value, m["matched_value"]):
+            continue
+        db.delete_match(m["id"])
+        touched.add(m["finding_id"])
+        removed += 1
+    for finding_id in touched:
+        recompute(finding_id)
+    return removed
+
+
 def backfill():
     """Score findings created before intel existed (or never touched since).
     Runs once at service start; cheap enough for tens of thousands of rows."""
@@ -247,17 +265,43 @@ def _match_summary(f):
     return "; ".join("%s=%s" % (m["term_type"], m["matched_value"]) for m in f["matches"])
 
 
+def _evidence_summary(ev):
+    if not ev:
+        return None
+    presence = json.loads(ev["presence_json"]) if ev.get("presence_json") else []
+    return {"captured_at": ev["captured_at"], "url": ev["url"], "http_status": ev["http_status"],
+            "raw_sha256": ev["raw_sha256"], "screenshot_sha256": ev["png_sha256"],
+            "matched_values_on_page": [p["value"] for p in presence if p["on_page"]],
+            "matched_values_not_on_page": [p["value"] for p in presence if not p["on_page"]],
+            "error": ev["error"]}
+
+
+def _evidence_line(ev):
+    e = _evidence_summary(ev)
+    if not e:
+        return "Evidence: none captured"
+    if e["error"]:
+        return "Evidence: %s at %s" % (e["error"], e["captured_at"][:19])
+    return ("Evidence: captured %s UTC, raw sha256 %s%s, matched values on page %d of %d" % (
+        e["captured_at"][:19], e["raw_sha256"],
+        ", screenshot sha256 %s" % e["screenshot_sha256"] if e["screenshot_sha256"] else "",
+        len(e["matched_values_on_page"]),
+        len(e["matched_values_on_page"]) + len(e["matched_values_not_on_page"])))
+
+
 def export_csv(findings):
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["id", "severity", "score", "category", "status", "title", "url",
-                     "engines", "matches", "first_seen", "last_seen", "snippet", "notes"])
+                     "engines", "matches", "first_seen", "last_seen", "snippet", "notes",
+                     "evidence"])
     for f in findings:
         writer.writerow([f["id"], f["severity"], f["score"], f["category"], f["status"],
                          f["title"] or "", f["url"],
                          ", ".join(s["source"] for s in f["sources"]) or f["source"],
                          _match_summary(f), f["first_seen"], f["last_seen"],
-                         f["snippet"] or "", f.get("notes") or ""])
+                         f["snippet"] or "", f.get("notes") or "",
+                         _evidence_line(f.get("evidence"))])
     return buf.getvalue()
 
 
@@ -273,6 +317,7 @@ def export_json(workspace, findings):
             "matches": [{"type": m["term_type"], "value": m["matched_value"],
                          "term": m.get("term_value")} for m in f["matches"]],
             "recommended_actions": actions_for(f["category"], f["matches"]),
+            "evidence": _evidence_summary(f.get("evidence")),
             "meta": json.loads(f["meta_json"]) if f.get("meta_json") else {},
         })
     return json.dumps({"workspace": workspace["name"], "client": workspace.get("client"),
@@ -296,6 +341,8 @@ def export_defectdojo(workspace, findings):
             "Matches: %s" % (_match_summary(f) or "none (provenance only)"),
             "",
             "Snippet: %s" % (f["snippet"] or ""),
+            "",
+            _evidence_line(f.get("evidence")),
         ] + (["", "Analyst notes: %s" % f["notes"]] if f.get("notes") else []))
         out.append({
             "title": "Dark web %s: %s" % (CATEGORY_LABELS.get(f["category"], "exposure"),

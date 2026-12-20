@@ -65,6 +65,54 @@ NOTICE: This toolkit is intended for authorized security testing only.
   <h2 style="margin-top:0">What to do</h2>
   <div class="card"><ol class="steps">{% for step in actions %}<li>{{ step }}</li>{% endfor %}</ol></div>
 
+  <h2 id="evidence">Evidence <small>what the page showed when it was captured</small></h2>
+  {% set ev = evidence[0] if evidence else none %}
+  <div class="card">
+    {% if ev %}
+      {% if ev.error %}
+      <p style="margin-top:0"><strong>{{ ev.captured_at | ts }} UTC</strong> {{ ev.trigger }}: {{ ev.error }}</p>
+      {% else %}
+      <div class="row" style="align-items:flex-start">
+        {% if ev.has_screenshot %}
+        <a href="{{ url_for('ui.evidence_screenshot', eid=ev.id) }}" target="_blank" rel="noopener noreferrer">
+          <img src="{{ url_for('ui.evidence_screenshot', eid=ev.id) }}" alt="screenshot captured {{ ev.captured_at | ts }}" style="width:260px;max-height:200px;object-fit:cover;object-position:top;border:1px solid var(--line);border-radius:4px"></a>
+        {% endif %}
+        <div style="flex:1;min-width:260px">
+          <div><strong>{{ ev.captured_at | ts }} UTC</strong> <span class="hint">{{ ev.trigger }}, HTTP {{ ev.http_status }}</span></div>
+          {% for p in ev.presence %}
+          <div style="margin-top:4px"><span class="tag {{ 'on' if p.on_page else 'off' }}">{{ 'on page' if p.on_page else 'not on page' }}</span> <span class="mono">{{ p.value }}</span></div>
+          {% else %}
+          <div class="hint" style="margin-top:4px">No content matches were recorded for this finding.</div>
+          {% endfor %}
+          <div class="hint mono" style="margin-top:8px">raw sha256 {{ ev.raw_sha256 }}{% if ev.png_sha256 %}<br>png sha256 {{ ev.png_sha256 }}{% endif %}</div>
+          {% if ev.screenshot_note %}<div class="hint" style="margin-top:6px">No screenshot: {{ ev.screenshot_note }}</div>{% endif %}
+          <div class="row" style="margin-top:10px">
+            <a class="btn btn-sm" href="{{ url_for('ui.evidence_snapshot', eid=ev.id) }}" target="_blank" rel="noopener noreferrer">Highlighted snapshot</a>
+            <a class="btn btn-sm btn-ghost" href="{{ url_for('ui.evidence_download', eid=ev.id, kind='text') }}">Page text</a>
+            <a class="btn btn-sm btn-ghost" href="{{ url_for('ui.evidence_download', eid=ev.id, kind='raw') }}">Raw HTML</a>
+            <a class="btn btn-sm btn-ghost" href="{{ url_for('ui.evidence_download', eid=ev.id, kind='meta') }}">Record</a>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+    {% else %}
+    <p class="hint" style="margin-top:0">Not captured yet. Evidence is captured automatically when a run records new content matches, and after a site analysis.</p>
+    {% endif %}
+    <form method="post" action="{{ url_for('ui.capture_evidence', fid=f.id) }}" style="margin-top:12px"><button class="btn-sm">Capture evidence now</button></form>
+    {% if evidence|length > 1 %}
+    <details style="margin-top:12px"><summary>{{ evidence|length - 1 }} earlier capture{{ 's' if evidence|length > 2 }}</summary>
+      <table>
+      {% for e in evidence[1:] %}
+      <tr><td class="num hint">{{ e.captured_at | ts }}</td><td class="hint">{{ e.trigger }}</td>
+          <td>{% if e.error %}<span class="hint">{{ e.error[:80] }}</span>{% else %}{{ e.presence | selectattr('on_page') | list | length }} of {{ e.presence | length }} on page{% endif %}</td>
+          <td class="actions-cell">{% if e.has_screenshot %}<a href="{{ url_for('ui.evidence_screenshot', eid=e.id) }}" target="_blank" rel="noopener noreferrer">Screenshot</a>{% endif %}
+          {% if not e.error %}<a href="{{ url_for('ui.evidence_snapshot', eid=e.id) }}" target="_blank" rel="noopener noreferrer">Snapshot</a>{% endif %}</td></tr>
+      {% endfor %}
+      </table>
+    </details>
+    {% endif %}
+  </div>
+
   <h2>Content matches <small>watch terms found in the title, snippet, or fetched page</small></h2>
   <table>
   <thead><tr><th>Type</th><th>Matched value</th><th>From term</th><th>Seen</th></tr></thead>

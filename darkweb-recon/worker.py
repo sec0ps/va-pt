@@ -15,9 +15,10 @@
 #
 # Purpose: Bounded worker pool for the darkweb recon subsystem. Runs full, hunt
 #          and single-term search jobs with sources queried in parallel on
-#          isolated circuits, crawls URL-watch monitors, matches watch terms
-#          against results and fetched bodies, links results to their job, scores
-#          and alerts, and runs source probes, inert snapshots and site analyses.
+#          isolated circuits, matches watch terms, scores and alerts, captures
+#          hashed and timestamped evidence with screenshots when findings gain
+#          matches, re-verifies findings through site analysis, and runs source
+#          probes and inert snapshots.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -60,16 +61,23 @@ content matches (which watch terms actually appear on the page).
 
 from __future__ import annotations
 
+import os
+import re
 import json
+import shutil
+import sqlite3
 import time
+import hashlib
 import logging
 import threading
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import db
 import intel
 import matching
-from analyzer import Analyzer, inert_snapshot
+from analyzer import (Analyzer, inert_snapshot, visible_text, mark_values, render_screenshot,
+                      mask_credential_pairs)
 from fetch import FetchError
 from torctl import TorError
 from sources import registry as source_registry
@@ -90,6 +98,7 @@ class _JobState:
         self.bodies = {}
         self.touched = set()
         self.new_ids = set()
+        self.new_match_ids = set()
         self.stats = {"sources_total": total_sources, "sources_done": 0, "terms_queried": 0,
                       "hits": 0, "findings_new": 0, "findings_seen": 0, "matches_added": 0,
                       "bodies_fetched": 0, "monitor_pages": 0, "source_errors": 0,
@@ -289,8 +298,10 @@ class Worker:
             workspace_id, state.job_id, record, self.config.snippet_max_chars)
         db.record_finding_source(finding_id, source_name, query)
         db.link_job_finding(state.job_id, finding_id, source_name, query, is_new)
+        added = 0
         for match in found:
-            db.add_finding_match(finding_id, match["term_id"], match["term_type"], match["value"])
+            if db.add_finding_match(finding_id, match["term_id"], match["term_type"], match["value"]):
+                added += 1
         intel.recompute(finding_id, body[:BODY_KEEP] if body else "")  # live score for the job page
         with state.lock:
             state.stats["findings_new" if is_new else "findings_seen"] += 1
@@ -298,6 +309,8 @@ class Worker:
             state.touched.add(finding_id)
             if is_new:
                 state.new_ids.add(finding_id)
+            if added:
+                state.new_match_ids.add(finding_id)
             if body and finding_id not in state.bodies:
                 state.bodies[finding_id] = body[:BODY_KEEP]
 
@@ -310,6 +323,14 @@ class Worker:
                 if intel.maybe_alert(self.config, workspace, finding):
                     alerts += 1
         state.stats["alerts_sent"] = alerts
+        if self.config.evidence_capture and state.new_match_ids:
+            queued = 0
+            for finding_id in sorted(state.new_match_ids):
+                if queued >= self.config.evidence_per_job:
+                    break
+                self._executor.submit(self._run_capture, finding_id, "run %d" % state.job_id)
+                queued += 1
+            state.stats["evidence_queued"] = queued
 
     # probes ---------------------------------------------------------------
 
@@ -334,6 +355,130 @@ class Worker:
         result.update(status="done", term=term, at=time.strftime("%Y-%m-%d %H:%M:%S"))
         result["hits"] = result.get("hits", [])[:5]
         db.set_source_probe(source_id, result)
+
+    # evidence ---------------------------------------------------------------
+
+    def submit_capture(self, finding_id, trigger):
+        self._executor.submit(self._run_capture, finding_id, trigger)
+
+    def _run_capture(self, finding_id, trigger):
+        try:
+            self.capture_evidence(finding_id, trigger)
+        except Exception:
+            log.exception("evidence capture crashed for finding %s", finding_id)
+
+    @staticmethod
+    def _presence(text, matches):
+        """For each matched value: is it on the captured page right now?"""
+        low = (text or "").lower()
+        out = []
+        for m in matches:
+            value = m["matched_value"] or ""
+            if m["term_type"] == "credential" and ":" in value:
+                user = value.rsplit(":", 1)[0]
+                found = re.search(re.escape(user) + r"\s*[:|]", text or "", re.IGNORECASE) is not None
+                needle = user
+            elif m["term_type"] == "card" and "*" in value:
+                head, tail = value[:6], value[-4:]
+                found = any(re.sub(r"\D", "", c).startswith(head) and re.sub(r"\D", "", c).endswith(tail)
+                            for c in matching.CARD_CANDIDATE_RE.findall(text or ""))
+                needle = None
+            else:
+                found = value.lower() in low
+                needle = value
+            out.append({"type": m["term_type"], "value": value, "on_page": found,
+                        "needle": needle})
+        return out
+
+    def evidence_dir(self, workspace_id, finding_id=None):
+        path = os.path.join(self.config.data_dir, "evidence", "ws%d" % workspace_id)
+        return os.path.join(path, "f%d" % finding_id) if finding_id is not None else path
+
+    def capture_evidence(self, finding_id, trigger):
+        """Fetch the finding's page now and keep a dated, hashed record of it.
+
+        Stores the raw response (never rendered, the record the hash anchors),
+        its visible text, an inert snapshot with every matched value highlighted
+        and credential secrets masked (CREDENTIAL_MASK), and a PNG rendered from
+        that snapshot, under data/evidence/ws<id>/f<id>/<UTC stamp>/ with
+        sha256 digests in the evidence row. Each matched value is recorded as
+        present or absent on the page at capture time. A failed fetch is stored
+        too, as evidence that the page was unreachable at that moment.
+        """
+        finding = db.get_finding(finding_id)
+        if finding is None:
+            return None
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        row = {"finding_id": finding_id, "workspace_id": finding["workspace_id"],
+               "captured_at": now.isoformat(), "trigger": trigger, "url": finding["url"]}
+        source = self._source_for_finding(finding)
+        headers = source.request_headers() if source else None
+        direct = bool(source) and not source.uses_tor
+        try:
+            if not direct:
+                self.tor.wait_ready(self.config.job_tor_wait)
+            result = self.fetcher.get_with_retry(finding["url"], isolation="ev%d" % finding_id,
+                                                 headers=headers, direct=direct)
+        except (FetchError, TorError) as exc:
+            row["error"] = "page not retrievable at capture time: %s" % exc
+            try:
+                return db.add_evidence(row)
+            except sqlite3.IntegrityError:
+                return None
+
+        raw = result["text"] or ""
+        text = visible_text(raw)
+        presence = self._presence(text, db.list_matches_for_finding(finding_id))
+        folder = os.path.join(self.evidence_dir(finding["workspace_id"], finding_id), stamp)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+
+        def write(name, data):
+            blob = data.encode("utf-8", "replace") if isinstance(data, str) else data
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(blob)
+            os.chmod(os.path.join(folder, name), 0o600)
+            return hashlib.sha256(blob).hexdigest()
+
+        row.update(dir=folder, http_status=result.get("status"),
+                   raw_sha256=write("raw.html.txt", raw), text_sha256=write("page.txt", text))
+        on_page = [p for p in presence if p["on_page"]]
+        banner = ("EVIDENCE  captured %s UTC  via %s\n%s  HTTP %s\nraw sha256 %s\n"
+                  "matched values on page: %d of %d%s" % (
+                      now.strftime("%Y-%m-%d %H:%M:%S"), "direct" if direct else "Tor",
+                      finding["url"], result.get("status"), row["raw_sha256"],
+                      len(on_page), len(presence),
+                      "" if presence else " (no matches recorded)"))
+        snapshot = inert_snapshot(raw)
+        if self.config.credential_mask:
+            snapshot = mask_credential_pairs(snapshot)
+        snapshot = mark_values(snapshot, [p["needle"] for p in on_page], banner)
+        write("snapshot.html", snapshot)
+        if self.config.evidence_screenshots:
+            png = os.path.join(folder, "screenshot.png")
+            note = render_screenshot(snapshot, png)
+            if note is None and os.path.exists(png):
+                os.chmod(png, 0o600)
+                with open(png, "rb") as fh:
+                    row["png_sha256"] = hashlib.sha256(fh.read()).hexdigest()
+                row["has_screenshot"] = 1
+            else:
+                row["screenshot_note"] = note
+                log.warning("evidence screenshot skipped for finding %s: %s", finding_id, note)
+        row["presence_json"] = json.dumps([{k: p[k] for k in ("type", "value", "on_page")}
+                                           for p in presence])
+        meta = dict(row)
+        meta.pop("dir", None)
+        write("evidence.json", json.dumps(meta, indent=2))
+        try:
+            evidence_id = db.add_evidence(row)
+        except sqlite3.IntegrityError:
+            # the finding was purged or its workspace deleted while capturing
+            shutil.rmtree(folder, ignore_errors=True)
+            return None
+        log.info("evidence %s captured for finding %s (%d of %d matched values on page)",
+                 evidence_id, finding_id, len(on_page), len(presence))
+        return evidence_id
 
     # snapshots and analyses -----------------------------------------------
 
@@ -401,14 +546,20 @@ class Worker:
                 if link["is_onion"]:
                     onion_links.add(link["url"])
 
-        # The crawl reads more of the site than a job does; re-match and re-score
-        # the finding against it so an analysis can raise (or settle) its severity.
+        # The crawl reads more of the site than a job does. Re-verify the finding
+        # against what is there now: its watch-term matches are replaced with the
+        # ones found in the title, snippet and crawled text (hunt matches stay),
+        # it is re-scored, and fresh evidence of the root page is captured.
         if finding is not None:
             text = "\n".join(body)
             terms = db.list_enabled_watch_terms(finding["workspace_id"])
-            for match in matching.scan_text(text, matching.build_matchers(terms, self.config)):
+            blob = "%s %s\n%s" % (finding["title"] or "", finding["snippet"] or "", text)
+            db.delete_term_matches_for_finding(finding["id"])
+            for match in matching.scan_text(blob, matching.build_matchers(terms, self.config)):
                 db.add_finding_match(finding["id"], match["term_id"], match["term_type"], match["value"])
             intel.recompute(finding["id"], text[:BODY_KEEP])
+            if self.config.evidence_capture:
+                self.submit_capture(finding["id"], "analysis %d" % analysis_id)
 
         stats = {"pages_fetched": len(pages), "onion_links_found": len(onion_links)}
         db.mark_analysis_finished(analysis_id, "completed", stats, None)

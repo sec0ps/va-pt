@@ -8,3 +8,4 @@ waitress>=3.0.0
 cheroot>=10.0.0
 APScheduler>=3.10.0
 argon2-cffi>=23.1.0
+playwright>=1.40

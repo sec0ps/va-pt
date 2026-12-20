@@ -206,6 +206,9 @@ def main():
     config.ensure_dirs()
     db.init_db()
     db.fail_stale_jobs()
+    pruned = intel.prune_invalid_matches()
+    if pruned:
+        log.info("removed %d stored matches the current matchers would not produce", pruned)
     scored = intel.backfill()
     if scored:
         log.info("scored %d findings from before the intel layer", scored)

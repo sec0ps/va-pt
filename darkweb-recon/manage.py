@@ -174,6 +174,8 @@ def cmd_delete_workspace(args):
             print("nothing deleted")
             return 1
     db.delete_workspace(ws["id"])
+    import shutil
+    shutil.rmtree(os.path.join(Config().data_dir, "evidence", "ws%d" % ws["id"]), ignore_errors=True)
     print("deleted workspace %s; restart a running console so its scheduler drops the "
           "workspace's schedules" % ws["name"])
     return 0

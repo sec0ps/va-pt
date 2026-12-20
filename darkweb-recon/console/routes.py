@@ -14,11 +14,11 @@
 #          in accordance with the terms of the license.
 #
 # Purpose: Flask console HTTP routes for the darkweb recon subsystem:
-#          authentication, overview dashboard, workspace findings with filtering
-#          and bulk triage, hunts and single-term runs, profile seeding, watch
-#          terms, schedules, exports, purge and delete, finding notes and
-#          analysis, live job results, source management with probes and write-
-#          only secrets, users, and settings.
+#          authentication, overview, workspace findings with filtering and bulk
+#          triage, hunts and term runs, profile seeding, terms, schedules,
+#          exports, purge and delete, finding notes, analysis and evidence
+#          capture with screenshot, snapshot and download views, live job
+#          results, sources, users and settings.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -47,9 +47,10 @@ itself while the work runs, so no request blocks on Tor except the inert
 import re
 import json
 import os
+import shutil
 
 from flask import (Blueprint, render_template, request, redirect, url_for,
-                   flash, abort, g, session, current_app, make_response)
+                   flash, abort, g, session, current_app, make_response, send_file)
 from markupsafe import escape
 from apscheduler.triggers.cron import CronTrigger
 
@@ -534,6 +535,7 @@ def purge_workspace(wid):
         flash("type the workspace name exactly to confirm the purge", "error")
         return redirect(_ws_url(wid, "manage"))
     removed = db.delete_findings_for_workspace(wid)
+    shutil.rmtree(_worker().evidence_dir(wid), ignore_errors=True)
     flash("purged %d findings; terms and schedules kept" % removed, "ok")
     return redirect(_ws_url(wid))
 
@@ -552,6 +554,7 @@ def delete_workspace(wid):
     for sch in db.list_schedules(wid):
         _sched().remove_schedule(sch["id"])
     db.delete_workspace(wid)
+    shutil.rmtree(_worker().evidence_dir(wid), ignore_errors=True)
     flash("workspace '%s' deleted" % ws["name"], "ok")
     return redirect(url_for("ui.dashboard"))
 
@@ -561,6 +564,9 @@ def delete_workspace(wid):
 def export_workspace(wid, fmt):
     ws = _workspace_or_abort(wid)
     findings = db.list_findings_for_export(wid, request.args.get("dismissed") == "1")
+    latest = db.latest_evidence_map(f["id"] for f in findings)
+    for f in findings:
+        f["evidence"] = latest.get(f["id"])
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", ws["name"])
     if fmt == "csv":
         body, mime, ext = intel.export_csv(findings), "text/csv", "csv"
@@ -608,8 +614,12 @@ def finding_detail(fid):
             meta = json.loads(finding["meta_json"])
         except ValueError:
             meta = {}
+    evidence = db.list_evidence(fid)
+    for ev in evidence:
+        ev["presence"] = json.loads(ev["presence_json"]) if ev.get("presence_json") else []
     return render_template(
         "finding.html", f=finding, ws=db.get_workspace(finding["workspace_id"]),
+        evidence=evidence,
         matches=matches, meta=meta,
         analyses=db.list_analyses_for_finding(fid),
         finding_sources=db.list_finding_sources(fid),
@@ -656,6 +666,66 @@ def finding_notes(fid):
     db.set_finding_notes(fid, request.form.get("notes", "").strip()[:5000] or None)
     flash("notes saved", "ok")
     return redirect(url_for("ui.finding_detail", fid=fid))
+
+
+@ui.route("/findings/<int:fid>/evidence", methods=["POST"])
+@login_required
+def capture_evidence(fid):
+    _finding_or_abort(fid)
+    _worker().submit_capture(fid, "manual by %s" % g.user["username"])
+    flash("evidence capture queued; it appears here once the page has been fetched", "ok")
+    return redirect(url_for("ui.finding_detail", fid=fid, _anchor="evidence"))
+
+
+def _evidence_or_abort(eid):
+    ev = db.get_evidence(eid)
+    if ev is None or not ev.get("dir"):
+        abort(404)
+    if not auth.can_access_workspace(g.user, ev["workspace_id"]):
+        abort(403)
+    return ev
+
+
+def _evidence_file(ev, name):
+    path = os.path.realpath(os.path.join(ev["dir"], name))
+    root = os.path.realpath(os.path.join(current_app.config["APP_CONFIG"].data_dir, "evidence"))
+    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+        abort(404)
+    return path
+
+
+@ui.route("/evidence/<int:eid>/screenshot.png")
+@login_required
+def evidence_screenshot(eid):
+    resp = send_file(_evidence_file(_evidence_or_abort(eid), "screenshot.png"), mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@ui.route("/evidence/<int:eid>/snapshot")
+@login_required
+def evidence_snapshot(eid):
+    with open(_evidence_file(_evidence_or_abort(eid), "snapshot.html"), encoding="utf-8",
+              errors="replace") as fh:
+        resp = make_response(fh.read())
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@ui.route("/evidence/<int:eid>/<kind>")
+@login_required
+def evidence_download(eid, kind):
+    names = {"text": "page.txt", "raw": "raw.html.txt", "meta": "evidence.json"}
+    if kind not in names:
+        abort(404)
+    ev = _evidence_or_abort(eid)
+    resp = send_file(_evidence_file(ev, names[kind]), mimetype="text/plain", as_attachment=True,
+                     download_name="finding%d-evidence%d-%s" % (ev["finding_id"], eid, names[kind]))
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 
 @ui.route("/findings/<int:fid>/rescore", methods=["POST"])

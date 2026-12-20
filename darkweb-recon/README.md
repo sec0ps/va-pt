@@ -62,6 +62,14 @@ General onion search engines index landing pages well. They rarely crawl forum t
 
 New plugin types are one file under `sources/` with a `@register` decorator. The plugin declares its own label, endpoint, console fields and secrets, so the registry, database seed and console pick it up without other edits.
 
+## Evidence
+
+Dark web pages change and disappear, so the console keeps proof of what a page showed when it was matched. When a run records new content matches on a finding, the worker fetches the page again and stores a capture under `data/evidence/ws<id>/f<id>/<UTC time>/`. It also captures after a site analysis, and the finding page has a "Capture evidence now" button. Each capture holds the raw response as served, its visible text, an inert snapshot with every matched value highlighted, a PNG screenshot of that snapshot and a JSON record. The record carries the capture time, URL, HTTP status, sha256 digests of the raw response and the screenshot, and whether each matched value was on the page at that moment. A page that could not be fetched is recorded as unreachable at that time.
+
+The screenshot is rendered from the sanitized snapshot by headless Chromium with JavaScript off, the browser offline and every request blocked. Images and media are removed before rendering, so nothing from the site is ever loaded or stored as a picture. With `CREDENTIAL_MASK` on, password halves of credential pairs are masked in the snapshot and screenshot. The raw response is kept exactly as served because it is what the digest proves, and the evidence folders are readable only by the console user. Chromium is downloaded on first use. If the box lacks its system libraries, the capture is kept without a screenshot and the log gives the install command. `evidence_capture`, `evidence_screenshots` and `evidence_per_job` are on the Settings page. Exports carry the latest capture's time and digests, and purging or deleting a workspace removes its evidence folders.
+
+Matches are re-verified two ways. At every start, stored matches that the current matchers could not have produced (left by older versions, such as a credential match with no password) are removed and the findings re-scored. A site analysis replaces a finding's watch-term matches with the ones found in its title, snippet and crawled pages now.
+
 ## Exports and alerts
 
 The Export and manage tab on a workspace downloads CSV, JSON or DefectDojo Generic Findings Import JSON. Dismissed findings are left out. The DefectDojo export also skips info findings with no content match and carries the recommended actions in the mitigation field.

@@ -16,9 +16,9 @@
 # Purpose: SQLite persistence layer for the darkweb recon subsystem. Creates and
 #          migrates the schema in WAL mode with owner-only file permissions,
 #          seeds sources from the plugin registry, and provides data access for
-#          users, workspaces, watch terms, sources and their secrets and probes,
-#          jobs and per-job results, schedules, findings with intel fields,
-#          matches, analyses, and settings.
+#          users, workspaces, terms, sources, jobs and per-job results,
+#          schedules, findings with intel fields, matches, evidence, analyses and
+#          settings.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -248,6 +248,27 @@ SCHEMA = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_job_findings_finding ON job_findings(finding_id)",
+    """
+    CREATE TABLE IF NOT EXISTS evidence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        finding_id INTEGER NOT NULL,
+        workspace_id INTEGER NOT NULL,
+        captured_at TEXT NOT NULL,
+        trigger TEXT,
+        url TEXT NOT NULL,
+        http_status INTEGER,
+        dir TEXT,
+        raw_sha256 TEXT,
+        text_sha256 TEXT,
+        png_sha256 TEXT,
+        has_screenshot INTEGER NOT NULL DEFAULT 0,
+        screenshot_note TEXT,
+        presence_json TEXT,
+        error TEXT,
+        FOREIGN KEY (finding_id) REFERENCES findings(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_evidence_finding ON evidence(finding_id)",
     """
     CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -776,12 +797,14 @@ def finding_sources_map(finding_ids):
 
 
 def add_finding_match(finding_id, term_id, term_type, matched_value):
+    """Record a match; returns True when it is new for this finding."""
     with connection() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT OR IGNORE INTO finding_matches (finding_id, term_id, term_type, "
             "matched_value, created_at) VALUES (?, ?, ?, ?, ?)",
             (finding_id, term_id, term_type, matched_value, _now()),
         )
+        return cur.rowcount == 1
 
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
@@ -1105,3 +1128,61 @@ def list_unscored_finding_ids():
         return [r["id"] for r in conn.execute(
             "SELECT id FROM findings WHERE score = 0 AND category = 'other' "
             "AND severity = 'info'").fetchall()]
+
+
+# match maintenance
+
+def list_all_matches():
+    with connection() as conn:
+        return _rows(conn.execute(
+            "SELECT m.id, m.finding_id, m.term_id, m.term_type, m.matched_value, "
+            "t.term AS term_value FROM finding_matches m "
+            "LEFT JOIN watch_terms t ON t.id = m.term_id"))
+
+
+def delete_match(match_id):
+    with connection() as conn:
+        conn.execute("DELETE FROM finding_matches WHERE id = ?", (match_id,))
+
+
+def delete_term_matches_for_finding(finding_id):
+    """Drop a finding's matches from stored watch terms (hunt matches stay)."""
+    with connection() as conn:
+        conn.execute("DELETE FROM finding_matches WHERE finding_id = ? AND term_id IS NOT NULL",
+                     (finding_id,))
+
+
+# evidence
+
+def add_evidence(row):
+    cols = ("finding_id", "workspace_id", "captured_at", "trigger", "url", "http_status", "dir",
+            "raw_sha256", "text_sha256", "png_sha256", "has_screenshot", "screenshot_note",
+            "presence_json", "error")
+    with connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO evidence (%s) VALUES (%s)" % (", ".join(cols), _placeholders(cols)),
+            [row.get(c) for c in cols])
+        return cur.lastrowid
+
+
+def get_evidence(evidence_id):
+    with connection() as conn:
+        return _row(conn.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)))
+
+
+def list_evidence(finding_id):
+    with connection() as conn:
+        return _rows(conn.execute(
+            "SELECT * FROM evidence WHERE finding_id = ? ORDER BY id DESC", (finding_id,)))
+
+
+def latest_evidence_map(finding_ids):
+    ids = list(finding_ids)
+    if not ids:
+        return {}
+    with connection() as conn:
+        rows = _rows(conn.execute(
+            "SELECT e.* FROM evidence e JOIN (SELECT finding_id, MAX(id) AS mid FROM evidence "
+            "WHERE finding_id IN (%s) GROUP BY finding_id) x ON e.id = x.mid" % _placeholders(ids),
+            ids))
+    return {r["finding_id"]: r for r in rows}

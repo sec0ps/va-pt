@@ -13,11 +13,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Watch-term entity extractors, phrase/literal matchers, and the content
-#          match engine for the darkweb recon subsystem. Provides case-
-#          insensitive literal and any-word matching, typed extractors that can
-#          be scoped to a term, domain-scoped credential matching, credential and
-#          card masking, query construction, and match-context snippets.
+# Purpose: Watch-term entity extractors, matchers and query construction for the
+#          darkweb recon subsystem. Provides literal, any-word, regex and typed
+#          extractor matching with domain-scoped credentials and masking,
+#          validation that retires stored matches older matcher versions
+#          produced, and match-context snippets.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -233,6 +233,33 @@ class Matcher:
             else:
                 results.append(digits)
         return results
+
+
+MASKED_PAN_RE = re.compile(r"^\d{6}\*+\d{4}$")
+
+
+def match_still_valid(term_type, term_value, matched_value):
+    """Could the current matcher for this term have produced matched_value?
+
+    Used to retire matches stored by older matcher versions -- for example a
+    credential "match" that is just the search term, with no user:password pair.
+    It checks shape and term scoping only; whether the value is still on the
+    page is what evidence capture records. Hunt matches (no stored term) for
+    literal, any and regex cannot be re-checked and are kept.
+    """
+    value = matched_value or ""
+    if term_value is None and term_type in ("literal", "any", "regex"):
+        return True
+    if term_type == "card":
+        digits = re.sub(r"\D", "", term_value or "")
+        if MASKED_PAN_RE.match(value):
+            return not digits or value.startswith(digits[:6])
+        return (value.isdigit() and 13 <= len(value) <= 19 and luhn_valid(value)
+                and (not digits or value.startswith(digits)))
+    matcher = Matcher(None, term_value, term_type, mask_credentials=False,
+                      per_term_cap=10 ** 6, value_cap=10 ** 6)
+    produced = {v.lower() for v in matcher.apply(value)}
+    return value.lower() in produced
 
 
 def build_matchers(terms, config):
