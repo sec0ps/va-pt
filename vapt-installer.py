@@ -18,7 +18,9 @@
 #          for a vulnerability assessment and penetration testing
 #          toolkit. It installs and configures security tools across multiple
 #          categories including exploitation, web testing, network scanning,
-#          mobile security, cloud security, and Active Directory testing.
+#          mobile security, cloud security, and Active Directory testing, and
+#          removes the tools, exclusive dependencies, and data of any category
+#          the operator deselects.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -34,6 +36,18 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
+"""Menu-driven installer, updater, and remover for the VAPT toolkit.
+
+Tool categories are declared once in tool_categories() and drive all three passes.
+/vapt/.install_manifest.json records which categories this host carries. Unchecking an
+installed category in the package menu removes it: plan_removal() works out what goes,
+the operator confirms the printed plan, and remove_categories() executes it.
+
+Removal is deliberately biased toward leaving things behind. A dependency goes only when
+nothing else on the host is found to need it: no installed package depends on or
+recommends it, no remaining tool imports, links, or lists it, and it is not part of the
+base install. Data the removed tools wrote, engagement data included, goes with them.
+"""
 
 import os
 import subprocess
@@ -43,6 +57,10 @@ import glob
 import json
 import datetime
 import shlex
+import gzip
+import fnmatch
+import importlib
+import importlib.metadata
 
 LOG_PATH = "/vapt/install_failures.log"
 MANIFEST_PATH = "/vapt/.install_manifest.json"
@@ -136,25 +154,63 @@ def read_manifest():
     try:
         with open(MANIFEST_PATH) as f:
             data = json.load(f)
-        return set(data.get("categories", []))
+        # No "categories" key: only provenance has been written so far (an interrupted
+        # first run), so the host is still un-tracked.
+        return set(data["categories"]) if "categories" in data else None
     except (json.JSONDecodeError, OSError) as e:
         print(f"  WARNING: manifest at {MANIFEST_PATH} is unreadable ({e}); "
               "treating host as un-tracked (update will cover all categories).")
         return None
 
-def write_manifest(categories):
-    """Union `categories` into the manifest and persist it. Never shrinks the
-    tracked set on its own - a category is only removed by an explicit rebuild."""
-    existing = read_manifest() or set()
-    merged = sorted(existing | set(categories))
-    data = {"categories": merged, "updated": datetime.datetime.now().isoformat()}
+def _load_manifest():
+    """Raw manifest dict, or {} when absent or unreadable."""
+    try:
+        with open(MANIFEST_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+def _save_manifest(data):
+    """Persist the manifest dict. Returns False (with a warning) if it can't be written."""
+    data["updated"] = datetime.datetime.now().isoformat()
     try:
         with open(MANIFEST_PATH, "w") as f:
             json.dump(data, f, indent=2)
-        print(f"Install manifest updated: {', '.join(merged)}")
+        return True
     except OSError as e:
         print(f"  WARNING: could not write manifest to {MANIFEST_PATH} ({e}). "
               "Update runs will fall back to covering all categories.")
+        return False
+
+def write_manifest(categories):
+    """Union `categories` into the manifest and persist it. Never shrinks the tracked
+    set - only manifest_forget() does that, after a category has been removed."""
+    data = _load_manifest()
+    data["categories"] = sorted((read_manifest() or set()) | set(categories))
+    if _save_manifest(data):
+        print(f"Install manifest updated: {', '.join(data['categories'])}")
+
+def record_provenance(slug, apt, pip):
+    """Remember which apt and pip packages appeared on the host while `slug` was being
+    installed. This is what lets a later removal tell the category's own dependencies
+    apart from packages that were already there. A no-op when nothing was added."""
+    if not (apt or pip):
+        return
+    data = _load_manifest()
+    for key, names in (("apt", apt), ("pip", pip)):
+        store = data.setdefault(key, {})
+        store[slug] = sorted(set(store.get(slug, [])) | set(names))
+    _save_manifest(data)
+
+def manifest_forget(slugs):
+    """Drop removed categories and their provenance records from the manifest."""
+    data = _load_manifest()
+    data["categories"] = sorted(set(data.get("categories", [])) - set(slugs))
+    for key in ("apt", "pip"):
+        for slug in slugs:
+            data.get(key, {}).pop(slug, None)
+    _save_manifest(data)
 
 def git_pull_changed(path):
     result = subprocess.run(f"cd {path} && git pull", shell=True,
@@ -921,47 +977,62 @@ def finalize_pipx_path():
         print("  -> For your CURRENT shell, run:  source ~/.bashrc   (or open a new terminal)")
 
 
+# Base apt set: everything NOT specific to radios. Wireless-only apt packages
+# (radios, monitor-mode/AP, SDR, captive-portal) live in WIRELESS_APT and install
+# with the 'wireless' category instead, so a WSL/no-radio host never pulls them.
+# Dual-use packages that happen to be used by the wireless framework but also by
+# other tooling (wget, iptables, network-manager, python3-bs4, ethtool, usbutils,
+# tshark/tcpdump) stay in base.
+# Category removal never touches anything listed here.
+BASE_APT = [
+    "vim", "subversion", "landscape-common", "ufw", "openssh-server", "net-tools",
+    "plocate", "screen", "whois", "libtool-bin", "make", "gcc", "ncftp",
+    "rar", "p7zip-full", "curl", "libpcap-dev", "libssl-dev", "hping3", "libssh-dev",
+    "g++", "arp-scan", "ruby-bundler", "freerdp2-dev", "libsqlite3-dev",
+    "nbtscan", "dsniff", "apache2", "secure-delete", "autoconf", "libpq-dev",
+    "libmysqlclient-dev", "default-mysql-client", "libsvn-dev",
+    "libsmbclient-dev", "libgcrypt20-dev",
+    # gssapi (pulled by ldeep) builds from source: krb5-config comes from
+    # libkrb5-dev, Python.h for the default pipx interpreter from python3-dev.
+    "libkrb5-dev", "python3-dev",
+    "libbson-dev", "libmongoc-dev", "python3-pip", "netsniff-ng", "httptunnel",
+    "ptunnel-ng", "udptunnel", "pipx", "python3-venv", "ruby-dev", "webhttrack",
+    "minicom", "openjdk-21-jre", "gnome-tweaks", "recordmydesktop",
+    "postgresql", "hydra-gtk", "hydra", "wine-development",
+    "libcurl4-openssl-dev", "smbclient", "nfs-common", "samba",
+    "snmp", "libsnmp-dev", "libsnmp-perl", "snmp-mibs-downloader", "docker.io",
+    "docker-compose", "httrack", "tshark", "git", "python-is-python3",
+    "tig", "tftpd-hpa", "libimage-exiftool-perl", "wkhtmltopdf", "libffi-dev",
+    "libyaml-dev", "libreadline-dev", "libncurses5-dev", "libgdbm-dev", "zlib1g-dev",
+    "build-essential", "bison", "libedit-dev", "libxml2-utils", "automake", "libtool",
+    "pkg-config", "ethtool", "shtool",
+    "libpcre3-dev", "libhwloc-dev", "libcmocka-dev",
+    "tcpdump", "usbutils", "python3-dnspython", "python3-aiofiles",
+    "python3-watchdog", "python3-pandas", "ldap-utils",
+    # dual-use (wireless framework + general): kept in base on purpose.
+    "python3-bs4", "wget", "network-manager", "iptables"
+]
+
+# Base Python packages, installed to user-site. Never touched by category removal.
+BASE_PIP = [
+    "build", "dnspython", "kerberoast", "knowsmore", "sherlock-project",
+    "wafw00f", "pypykatz", "zeep", "netaddr", "ujson", "aiomultiprocess", "censys",
+    "shodan", "playwright", "uvloop", "easysnmp", "pysnmp", "tftpy", "aiohttp", "fierce", "aioquic",
+    # ldap3 < 2.9 calls hmac.new() without an explicit digestmod in its NTLM path, which is
+    # fatal on Python 3.10+ (TypeError: Missing required parameter 'digestmod') and breaks
+    # EVERY NTLM LDAP bind done by a user-site tool here - certipy, knowsmore, kerberoast.
+    # Pinning the floor forces a stale 2.6-era user-site ldap3 to be upgraded in place.
+    # filter_uninstalled_pip() honors the ">=" floor: an ldap3 below 2.9.1 counts as missing
+    # and is upgraded once; a satisfying copy is skipped like any other installed package.
+    "ldap3>=2.9.1",
+]
+
 def install_base_dependencies():
     global PIP
     print("Performing system update and upgrade before installing package dependencies...")
     run_command("sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq -o Dpkg::Options::=--force-confold")
 
-    # Base apt set: everything NOT specific to radios. Wireless-only apt packages
-    # (radios, monitor-mode/AP, SDR, captive-portal) live in WIRELESS_APT and install
-    # with the 'wireless' category instead, so a WSL/no-radio host never pulls them.
-    # Dual-use packages that happen to be used by the wireless framework but also by
-    # other tooling (wget, iptables, network-manager, python3-bs4, ethtool, usbutils,
-    # tshark/tcpdump) stay in base.
-    apt_packages = [
-        "vim", "subversion", "landscape-common", "ufw", "openssh-server", "net-tools",
-        "plocate", "screen", "whois", "libtool-bin", "make", "gcc", "ncftp",
-        "rar", "p7zip-full", "curl", "libpcap-dev", "libssl-dev", "hping3", "libssh-dev",
-        "g++", "arp-scan", "ruby-bundler", "freerdp2-dev", "libsqlite3-dev",
-        "nbtscan", "dsniff", "apache2", "secure-delete", "autoconf", "libpq-dev",
-        "libmysqlclient-dev", "default-mysql-client", "libsvn-dev",
-        "libsmbclient-dev", "libgcrypt20-dev",
-        # gssapi (pulled by ldeep) builds from source: krb5-config comes from
-        # libkrb5-dev, Python.h for the default pipx interpreter from python3-dev.
-        "libkrb5-dev", "python3-dev",
-        "libbson-dev", "libmongoc-dev", "python3-pip", "netsniff-ng", "httptunnel",
-        "ptunnel-ng", "udptunnel", "pipx", "python3-venv", "ruby-dev", "webhttrack",
-        "minicom", "openjdk-21-jre", "gnome-tweaks", "recordmydesktop",
-        "postgresql", "hydra-gtk", "hydra", "wine-development",
-        "libcurl4-openssl-dev", "smbclient", "nfs-common", "samba",
-        "snmp", "libsnmp-dev", "libsnmp-perl", "snmp-mibs-downloader", "docker.io",
-        "docker-compose", "httrack", "tshark", "git", "python-is-python3",
-        "tig", "tftpd-hpa", "libimage-exiftool-perl", "wkhtmltopdf", "libffi-dev",
-        "libyaml-dev", "libreadline-dev", "libncurses5-dev", "libgdbm-dev", "zlib1g-dev",
-        "build-essential", "bison", "libedit-dev", "libxml2-utils", "automake", "libtool",
-        "pkg-config", "ethtool", "shtool",
-        "libpcre3-dev", "libhwloc-dev", "libcmocka-dev",
-        "tcpdump", "usbutils", "python3-dnspython", "python3-aiofiles",
-        "python3-watchdog", "python3-pandas", "ldap-utils",
-        # dual-use (wireless framework + general): kept in base on purpose.
-        "python3-bs4", "wget", "network-manager", "iptables"
-    ]
-
-    missing_apt = filter_uninstalled_apt(apt_packages)
+    missing_apt = filter_uninstalled_apt(BASE_APT)
     if missing_apt:
         print(f"Installing {len(missing_apt)} missing apt packages...")
         apt_install(missing_apt)
@@ -980,20 +1051,7 @@ def install_base_dependencies():
     # base deps - a WSL/no-radio host should never pull it just for base setup.
 
     print("Installing Python Packages and Dependencies")
-    pip_packages = [
-        "build", "dnspython", "kerberoast", "knowsmore", "sherlock-project",
-        "wafw00f", "pypykatz", "zeep", "netaddr", "ujson", "aiomultiprocess", "censys",
-        "shodan", "playwright", "uvloop", "easysnmp", "pysnmp", "tftpy", "aiohttp", "fierce", "aioquic",
-        # ldap3 < 2.9 calls hmac.new() without an explicit digestmod in its NTLM path, which is
-        # fatal on Python 3.10+ (TypeError: Missing required parameter 'digestmod') and breaks
-        # EVERY NTLM LDAP bind done by a user-site tool here - certipy, knowsmore, kerberoast.
-        # Pinning the floor forces a stale 2.6-era user-site ldap3 to be upgraded in place.
-        # filter_uninstalled_pip() honors the ">=" floor: an ldap3 below 2.9.1 counts as missing
-        # and is upgraded once; a satisfying copy is skipped like any other installed package.
-        "ldap3>=2.9.1",
-    ]
-
-    missing_pip = filter_uninstalled_pip(pip_packages)
+    missing_pip = filter_uninstalled_pip(BASE_PIP)
     if missing_pip:
         print(f"Installing {len(missing_pip)} missing pip packages...")
         pip_install(missing_pip)
@@ -1287,6 +1345,20 @@ def tool_categories():
       go_tools     - (name, path, build_cmd) rebuilt on update only when the pull changed
       post         - callables run after this category's install/update (kismet upgrade,
                      searchsploit-rc fix)
+      remove       - what deselecting the category has to undo beyond deleting its
+                     clone_tools trees. All keys optional:
+                       trees      - builder-made directories under /vapt
+                       make_uninstall - trees to run `sudo make uninstall` in first
+                       files      - installed files outside /vapt ("~/" = operator home)
+                       apt        - the category's own apt packages (globs allowed)
+                       apt_history - regex for apt command lines run by a tool's own
+                                    setup script; what those installed is a candidate
+                       pip / pipx - the tools' own distributions
+                       groups     - system groups the category created
+                       data       - per-user data dirs, removed for operator and root
+                       stray      - names of captures/loot written to arbitrary working
+                                    directories; found and offered separately
+                       keep_note  - printed when something is intentionally left
     """
     return {
         "exploitation": {
@@ -1322,6 +1394,11 @@ def tool_categories():
             # exploitdb's upstream .searchsploit_rc points at /opt/exploitdb; a pull can
             # restore it, so the correction re-applies on both install and update.
             "post": [fix_searchsploit_rc],
+            "remove": {
+                "trees": [MSF_DIR],
+                "data": [".msf4", ".set"],
+                "keep_note": "bettercap (installed by the base step)",
+            },
         },
         "web": {
             "label": "Web application",
@@ -1362,6 +1439,16 @@ def tool_categories():
                  "/usr/local/go/bin/go build -o katana ./cmd/katana && sudo install -m 755 katana /usr/local/bin/katana"),
             ],
             "post": [],
+            "remove": {
+                "trees": ["/vapt/web/zap"],
+                "files": ["/usr/local/bin/nuclei", "/usr/local/bin/katana",
+                          "/usr/local/bin/geckodriver", "~/go/bin/httpx"],
+                "pip": ["wapiti3"],
+                "data": [".ZAP", ".wapiti", "nuclei-templates", ".config/nuclei",
+                         ".cache/nuclei", ".config/katana", ".config/httpx",
+                         ".config/ffuf"],
+                "keep_note": "Firefox and Chromium (in use as desktop browsers)",
+            },
         },
         "container_cloud": {
             "label": "Container & cloud",
@@ -1373,6 +1460,10 @@ def tool_categories():
             "update_paths": ["/vapt/cloud/trivy", "/vapt/cloud/pacu"],
             "go_tools": [],
             "post": [],
+            "remove": {
+                "pipx": ["pacu"],
+                "data": [".local/share/pacu", ".cache/trivy"],
+            },
         },
         "ad_windows": {
             "label": "Active Directory / Windows",
@@ -1439,6 +1530,12 @@ def tool_categories():
                  "/usr/local/go/bin/go build -o kerbrute . && sudo install -m 755 kerbrute /usr/local/bin/kerbrute"),
             ],
             "post": [],
+            "remove": {
+                "files": ["/usr/local/bin/kerbrute"],
+                "pip": ["evil-winrm-py"],
+                "pipx": ["ldapdomaindump"],
+                "data": [".sccmhunter"],
+            },
         },
         "mobile": {
             "label": "Mobile security",
@@ -1450,6 +1547,10 @@ def tool_categories():
             "update_paths": ["/vapt/mobile/MobSF", "/vapt/mobile/objection"],
             "go_tools": [],
             "post": [],
+            "remove": {
+                "pip": ["objection"],
+                "data": [".MobSF", ".objection"],
+            },
         },
         "network": {
             "label": "Network & infrastructure",
@@ -1463,6 +1564,10 @@ def tool_categories():
                 ("amass", "/vapt/network/Amass", "/usr/local/go/bin/go install -v ./cmd/amass/..."),
             ],
             "post": [],
+            "remove": {
+                "files": ["~/go/bin/amass"],
+                "data": [".config/amass"],
+            },
         },
         "password": {
             # Crackers and wordlist-generators only - no bulk dictionaries, so this
@@ -1480,6 +1585,10 @@ def tool_categories():
             ],
             "go_tools": [],
             "post": [],
+            "remove": {
+                "trees": ["/vapt/passwords/JohnTheRipper"],
+                "data": [".john", ".hashcat", ".local/share/hashcat"],
+            },
         },
         "dictionaries": {
             # Bulk wordlists / dictionaries - large on disk, split out so password
@@ -1538,6 +1647,10 @@ def tool_categories():
             ],
             "go_tools": [],
             "post": [],
+            "remove": {
+                "make_uninstall": ["/vapt/scanners/nmap"],
+                "data": [".local/share/sqlmap", ".sqlmap"],
+            },
         },
         "osint": {
             "label": "OSINT / intel",
@@ -1557,6 +1670,10 @@ def tool_categories():
             ],
             "go_tools": [],
             "post": [],
+            "remove": {
+                "pip": ["IndicatorIntelligence"],
+                "data": [".recon-ng", ".spiderfoot"],
+            },
         },
         "wireless": {
             # One combined category spanning 802.11 attack tooling and SDR/RF. Skip
@@ -1579,6 +1696,21 @@ def tool_categories():
             ],
             "go_tools": [],
             "post": [update_kismet],
+            "remove": {
+                "trees": ["/vapt/wireless/aircrack-ng-1.7"],
+                "make_uninstall": ["/vapt/wireless/aircrack-ng-1.7"],
+                "files": ["/etc/apt/sources.list.d/kismet.list",
+                          "/etc/apt/keyrings/kismet-archive-keyring.asc"],
+                "apt": WIRELESS_APT + ["kismet*", "python3-kismet*"],
+                # eaphammer's ubuntu-unattended-setup runs its own `apt install`.
+                "apt_history": r"apt -yq install apache2 dnsmasq ",
+                "pip": ["QSpectrumAnalyzer"],
+                "groups": ["kismet"],
+                "data": [".kismet", ".kismet-gps", "kismet-captures",
+                         ".config/QtTinySA", ".config/QSpectrumAnalyzer"],
+                "stray": ["Kismet-*.kismet", "eap_loot_*", "waf_loot_*"],
+                "keep_note": "bettercap (installed by the base step)",
+            },
         },
     }
 
@@ -1602,12 +1734,15 @@ def install_selected_categories(selected):
             print(f"  WARNING: unknown category '{slug}', skipping.")
             continue
         print(f"\n=== {spec['label']} ===")
+        apt_before, pip_before = set(_apt_installed()), set(_pip_dists())
         for tool in spec["clone_tools"]:
             check_and_install(*tool)
         for builder in spec["builders"]:
             builder()
         for hook in spec["post"]:
             hook()
+        record_provenance(slug, set(_apt_installed()) - apt_before,
+                          set(_pip_dists()) - pip_before)
 
     # bettercap is shared L2/MITM tooling; install it when exploitation or wireless
     # is in scope (the categories whose workflows drive it).
@@ -1622,12 +1757,518 @@ def install_selected_categories(selected):
     print("\nToolkit packages install pass complete.")
     print_failure_summary()
 
+# ---------------------------------------------------------------------------
+# Category removal. plan_removal() is read-only and decides everything up front;
+# remove_categories() prints the plan, takes one confirmation, and executes it.
+# Anything uncertain is kept and reported, never removed.
+# ---------------------------------------------------------------------------
+
+# Installed by a category but relied on by the desktop itself: Wi-Fi association,
+# regulatory/rfkill control, NetworkManager connection sharing, everyday browsers.
+APT_NEVER_REMOVE = {
+    "wpasupplicant", "iw", "rfkill", "dnsmasq-base", "wireless-regdb",
+    "firefox", "chromium", "chromium-browser",
+}
+
+# A pip package on a host with no provenance record counts as a tool's dependency only
+# if it was installed within this long after that tool was cloned.
+PIP_WINDOW_SECONDS = 2 * 3600
+
+def _capture(command):
+    """stdout of a read-only query, in the C locale so output can be parsed."""
+    return subprocess.run(command, shell=True, capture_output=True, text=True,
+                          errors="replace",
+                          env={**os.environ, "LC_ALL": "C"}).stdout
+
+def _quote_all(items):
+    return " ".join(shlex.quote(i) for i in items)
+
+def _apt_installed():
+    """{package: is_system} for every installed apt package. is_system is True for
+    Essential packages and priorities required/important/standard."""
+    out = _capture("dpkg-query -W -f='${Package}\t${db:Status-Status}\t${Essential}\t${Priority}\n'")
+    pkgs = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4 and parts[1] == "installed":
+            pkgs[parts[0]] = parts[2] == "yes" or parts[3] in ("required", "important", "standard")
+    return pkgs
+
+def _pip_dists():
+    """{normalized name: [Distribution, ...]} for every Python distribution visible to
+    this interpreter, across user-site, /usr/local, and the apt-owned /usr/lib."""
+    importlib.invalidate_caches()
+    dists = {}
+    for dist in importlib.metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            dists.setdefault(_pep503(name), []).append(dist)
+    return dists
+
+def _dist_dir(dist):
+    return str(dist.locate_file(""))
+
+def _pip_scope(dist):
+    """'user' or 'system' for a pip-owned copy, None for one apt owns (never touched)."""
+    where = os.path.realpath(_dist_dir(dist))
+    if where.startswith(os.path.realpath(os.path.expanduser("~/.local")) + "/"):
+        return "user"
+    if where.startswith("/usr/local/"):
+        return "system"
+    return None
+
+def _dist_requires(dist):
+    """Normalized names a distribution requires, ignoring optional extras."""
+    names = set()
+    for req in dist.requires or []:
+        if re.search(r"\bextra\s*==", req):
+            continue
+        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", req)
+        if m:
+            names.add(_pep503(m.group(1)))
+    return names
+
+def _dist_modules(dist):
+    """Top-level import names a distribution provides."""
+    mods = set()
+    for f in dist.files or []:
+        top = f.parts[0]
+        if top.endswith((".dist-info", ".egg-info", ".data")) or top in ("..", "__pycache__"):
+            continue
+        mods.add(top.split(".")[0])
+    mods.update((dist.read_text("top_level.txt") or "").split())
+    return mods
+
+def _requirement_names(path):
+    """Normalized project names listed in a requirements file."""
+    names = set()
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+                if m:
+                    names.add(_pep503(m.group(1)))
+    except OSError:
+        pass
+    return names
+
+def _pip_closure(names, dists):
+    """names plus everything they transitively require, limited to what is installed."""
+    seen, todo = set(), [n for n in names if n in dists]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for dist in dists[name]:
+            todo.extend(r for r in _dist_requires(dist) if r in dists)
+    return seen
+
+def _scan_remaining(excluded):
+    """Walk every tool tree that is staying and collect what it uses: Python modules
+    imported, projects named in requirements files, and shared-library sonames linked.
+    `sonames` is None if readelf is unavailable, meaning 'assume every library is used'."""
+    modules, projects, elf = set(), set(), []
+    here = os.path.dirname(os.path.abspath(__file__))
+    home = os.path.expanduser("~")
+    roots = ["/vapt", here, "/usr/local", "/opt", f"{home}/.local", f"{home}/go/bin",
+             f"{home}/.cargo/bin", f"{home}/.rbenv"]
+    importer = re.compile(rb"^[ \t]*(?:from[ \t]+([A-Za-z_]\w*)|import[ \t]+([^\n#;]+))", re.M)
+
+    for root in roots:
+        # Installed Python packages declare their needs in metadata, which is checked
+        # separately; only operator-facing tool trees are read for imports.
+        read_python = root in ("/vapt", here, "/opt")
+        for cur, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")
+                       and os.path.join(cur, d) not in excluded]
+            for name in files:
+                path = os.path.join(cur, name)
+                if path in excluded:
+                    continue
+                try:
+                    if read_python and re.fullmatch(r"requirements.*(\.txt)?", name, re.I):
+                        projects |= _requirement_names(path)
+                    if not os.path.isfile(path) or os.path.islink(path):
+                        continue
+                    executable = os.stat(path).st_mode & 0o111
+                    if not (name.endswith(".py") or executable or ".so" in name):
+                        continue
+                    with open(path, "rb") as f:
+                        head = f.read(64)
+                        if head[:4] == b"\x7fELF":
+                            elf.append(path)
+                            continue
+                        if not read_python or not (
+                                name.endswith(".py")
+                                or (head[:2] == b"#!" and b"python" in head.split(b"\n")[0])):
+                            continue
+                        body = head + f.read()
+                except OSError:
+                    continue
+                for frm, imp in importer.findall(body):
+                    if frm:
+                        modules.add(frm.decode())
+                    for part in imp.split(b","):
+                        words = part.split()
+                        if words:
+                            modules.add(words[0].split(b".")[0].decode(errors="replace"))
+
+    sonames = set()
+    if subprocess.run("command -v readelf", shell=True, capture_output=True).returncode != 0:
+        sonames = None
+    else:
+        for i in range(0, len(elf), 200):
+            out = _capture(f"readelf -dW {_quote_all(elf[i:i + 200])} 2>/dev/null")
+            sonames.update(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", out))
+    return modules, projects, sonames
+
+def _apt_history_installs(pattern):
+    """Packages that apt's own log shows were newly installed by command lines matching
+    `pattern`. Packages already present at the time do not appear in the log entry, so
+    they are never returned."""
+    found = set()
+    for path in glob.glob("/var/log/apt/history.log*"):
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rt", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for block in text.split("\n\n"):
+            cmd = re.search(r"^Commandline: (.*)$", block, re.M)
+            inst = re.search(r"^Install: (.*)$", block, re.M)
+            if cmd and inst and re.search(pattern, cmd.group(1)):
+                found.update(re.findall(r"(?:^|, )([a-z0-9][a-z0-9+.-]*):\w+ \(", inst.group(1)))
+    return found
+
+def _apt_rdepends(packages):
+    """{package: installed packages that depend on or recommend it}."""
+    rdeps = {p: set() for p in packages}
+    if not packages:
+        return rdeps
+    out = _capture("apt-cache rdepends --installed --no-suggests --no-conflicts "
+                   "--no-breaks --no-replaces --no-enhances " + _quote_all(sorted(packages)))
+    current = None
+    for line in out.splitlines():
+        if line and not line[0].isspace():
+            if line != "Reverse Depends:":
+                current = line.strip().split(":")[0]
+        elif current in rdeps and line.strip():
+            rdeps[current].add(line.strip().lstrip("|").split(":")[0])
+    return rdeps
+
+def _apt_simulate(args):
+    """Package names a simulated apt-get run would remove."""
+    out = _capture(f"apt-get -s {args}")
+    return {p.split(":")[0] for p in re.findall(r"^(?:Remv|Purg) (\S+)", out, re.M)}
+
+def _plan_apt(slugs, specs, scan, dists_kept):
+    """Return (remove, keep) sets of apt package names for the categories going away.
+    `keep` holds the candidates that something else turned out to need."""
+    installed = _apt_installed()
+    recorded = _load_manifest().get("apt", {})
+    wanted = set()
+    for slug in slugs:
+        spec = specs[slug]
+        for pattern in spec.get("apt", []):
+            wanted.update(fnmatch.filter(installed, pattern))
+        wanted.update(recorded.get(slug, []))
+        if spec.get("apt_history"):
+            wanted |= _apt_history_installs(spec["apt_history"])
+    wanted &= set(installed)
+    if not wanted:
+        return set(), set()
+
+    modules, projects, sonames = scan
+    needed_projects = projects | {r for d in dists_kept for r in _dist_requires(d)}
+
+    def in_use(pkg):
+        if (installed[pkg] or pkg in APT_NEVER_REMOVE or pkg in BASE_APT
+                or pkg.startswith(("linux-", "ubuntu-", "snapd"))):
+            return True
+        # management AP boot service installed by wireless/wireless-mgmt.py
+        if pkg == "hostapd" and os.path.exists("/etc/systemd/system/mgmt-wifi.service"):
+            return True
+        for path in _capture(f"dpkg -L {shlex.quote(pkg)}").splitlines():
+            base = os.path.basename(path)
+            if re.search(r"\.so(\.|$)", base) and "/python3" not in path:
+                if sonames is None or base in sonames:
+                    return True
+            m = re.match(r"/usr/lib/python3/dist-packages/([^/]+)$", path)
+            if m:
+                top = m.group(1)
+                info = re.match(r"(.+?)-[^-]+.*\.(?:egg|dist)-info$", top)
+                if info:
+                    if _pep503(info.group(1)) in needed_projects:
+                        return True
+                elif top.split(".")[0] in modules:
+                    return True
+        return False
+
+    def settle(candidates):
+        """Drop in-use packages, then anything a surviving package still needs."""
+        keep = {p for p in candidates if in_use(p)}
+        rdeps = _apt_rdepends(candidates)
+        while True:
+            going = candidates - keep
+            held = {p for p in going if rdeps[p] - going}
+            if not held:
+                return going
+            keep |= held
+
+    remove = settle(wanted)
+    if remove:
+        # Dependencies only these packages pulled in: what apt would autoremove after
+        # the purge, less what it would already autoremove today.
+        orphans = (_apt_simulate("purge --auto-remove " + _quote_all(sorted(remove)))
+                   - _apt_simulate("autoremove")) & set(installed)
+        remove = settle(remove | orphans)
+    # Last word goes to apt: drop any package whose purge would take out something else.
+    if remove and _apt_simulate("purge " + _quote_all(sorted(remove))) - remove:
+        remove = {p for p in remove if not _apt_simulate(f"purge {shlex.quote(p)}") - remove}
+        if _apt_simulate("purge " + _quote_all(sorted(remove))) - remove:
+            remove = set()
+    return remove, wanted - remove
+
+def _plan_pip(slugs, specs, cats, scan):
+    """Return (remove, keep, dists_kept): (name, scope) pairs to uninstall, the names of
+    candidates kept because something else uses them, and every distribution staying."""
+    dists = _pip_dists()
+    recorded = _load_manifest().get("pip", {})
+    tools, deps = set(), set()
+    for slug in slugs:
+        own = {_pep503(n) for n in specs[slug].get("pip", [])}
+        tools |= own & set(dists)
+        if recorded.get(slug):
+            deps |= set(recorded[slug]) & set(dists)
+        # Installs that predate provenance records: a tool's requirements, provided pip
+        # put them there right after that tool was cloned.
+        for _, tree, setup in cats[slug]["clone_tools"]:
+            names = set()
+            for cmd in setup or []:
+                m = re.search(r"-r (\S+)", cmd)
+                if m:
+                    names |= _requirement_names(os.path.join(tree, m.group(1)))
+                elif cmd.startswith("sudo pip3") or "pip3 install" in cmd:
+                    names |= own
+            stamp = os.path.join(tree, ".git", "description")
+            if not names or not os.path.exists(stamp):
+                continue
+            cloned = os.path.getmtime(stamp)
+            for name in _pip_closure(names, dists):
+                times = []
+                for dist in dists[name]:
+                    try:
+                        times.append(os.path.getmtime(dist.locate_file(
+                            next(f for f in dist.files or [] if f.name == "INSTALLER"))))
+                    except (OSError, StopIteration):
+                        times.append(0)
+                if all(cloned <= t <= cloned + PIP_WINDOW_SECONDS for t in times):
+                    deps.add(name)
+    deps -= tools
+
+    modules, projects, _ = scan
+    base = _pip_closure({_pep503(re.split(r"[<>=]", p)[0]) for p in BASE_PIP}
+                        | {"pip", "setuptools", "wheel"}, dists)
+    keep = {n for n in deps if n in base or n in projects
+            or any(_dist_modules(d) & modules for d in dists[n])}
+    while True:
+        going = (tools | deps) - keep
+        required = {r for n, ds in dists.items() if n not in going
+                    for d in ds for r in _dist_requires(d)}
+        held = (going & deps & required)
+        if not held:
+            break
+        keep |= held
+
+    remove, dists_kept = [], []
+    for name, copies in dists.items():
+        for dist in copies:
+            scope = _pip_scope(dist) if name in going else None
+            if scope:
+                remove.append((name, scope))
+            else:
+                dists_kept.append(dist)
+    return sorted(set(remove)), keep, dists_kept
+
+def _find_stray(patterns, excluded):
+    """Captures and loot directories written outside the tools' own trees."""
+    hits = set()
+    if not patterns:
+        return []
+    for root in {os.path.expanduser("~"), "/vapt", os.getcwd()} - {"/"}:
+        for cur, dirs, files in os.walk(root):
+            if cur[len(root):].count("/") >= 6:
+                dirs[:] = []
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and os.path.join(cur, d) not in excluded]
+            for name in list(dirs) + files:
+                if any(fnmatch.fnmatch(name, p) for p in patterns):
+                    hits.add(os.path.join(cur, name))
+                    if name in dirs:
+                        dirs.remove(name)
+    return sorted(hits)
+
+def _exists(path):
+    """lexists() that can also see into root-only directories such as /root."""
+    return os.path.lexists(path) or subprocess.run(
+        f"sudo test -e {shlex.quote(path)}", shell=True, capture_output=True).returncode == 0
+
+def _remove_path(path):
+    """Delete one planned path. Refuses anything that is not a specific item below a
+    directory the toolkit writes to, so a bad entry can never take out a parent."""
+    path = os.path.normpath(path)
+    home = os.path.expanduser("~")
+    allowed = (path.startswith("/vapt/") and path.count("/") >= 3
+               or any(path.startswith(p + "/") for p in
+                      (home, "/root", "/usr/local/bin", "/etc/apt/sources.list.d",
+                       "/etc/apt/keyrings", os.getcwd())))
+    if not allowed or path in (home, f"{home}/.config", f"{home}/.local", f"{home}/.cache"):
+        print(f"  REFUSED: {path} is outside the toolkit's removal paths")
+        FAILED_PACKAGES.append(f"remove: {path} (refused)")
+        return False
+    print(f"  [delete] {path} ...", end=" ", flush=True)
+    if run_command(f"sudo rm -rf --one-file-system -- {shlex.quote(path)}") and not _exists(path):
+        print("ok")
+        return True
+    print("FAILED")
+    FAILED_PACKAGES.append(f"remove: {path}")
+    return False
+
+def plan_removal(slugs):
+    """Work out everything that removing `slugs` would take off this host. Read-only."""
+    cats = tool_categories()
+    specs = {s: cats[s].get("remove", {}) for s in slugs}
+
+    def collect(key):
+        return [item for s in slugs for item in specs[s].get(key, [])]
+
+    trees = [t[1] for s in slugs for t in cats[s]["clone_tools"]] + collect("trees")
+    files = [os.path.expanduser(f) for f in collect("files")]
+    data = [f"{base}/{d}" for d in collect("data")
+            for base in (os.path.expanduser("~"), "/root")]
+    excluded = set(trees) | set(files)
+
+    # What `make uninstall` will take out of /usr/local is leaving too; its library links
+    # must not count as something still in use. Matched by the names built in the tree.
+    built = {f for t in collect("make_uninstall") for _, _, fs in os.walk(t) for f in fs}
+    leaving = {os.path.join(cur, f) for cur, _, fs in os.walk("/usr/local")
+               for f in fs if f in built}
+
+    scan = _scan_remaining(excluded | leaving)
+    pip, pip_keep, dists_kept = _plan_pip(slugs, specs, cats, scan)
+    apt, apt_keep = _plan_apt(slugs, specs, scan, dists_kept)
+    have_pipx = pipx_installed()
+    return {
+        "slugs": slugs,
+        "labels": [cats[s]["label"] for s in slugs],
+        "make_uninstall": [t for t in collect("make_uninstall") if os.path.exists(f"{t}/Makefile")],
+        "trees": [t for t in trees if os.path.lexists(t)],
+        "files": [f for f in files if os.path.lexists(f)],
+        "data": [d for d in data if _exists(d)],
+        "stray": _find_stray(collect("stray"), excluded | set(data)),
+        "pip": pip,
+        "pipx": [p for p in collect("pipx") if _pep503(p) in have_pipx],
+        "apt": sorted(apt),
+        "groups": collect("groups"),
+        "keep": sorted(apt_keep | pip_keep),
+        "notes": sorted({specs[s]["keep_note"] for s in slugs if specs[s].get("keep_note")}),
+    }
+
+def _print_removal_plan(plan):
+    print(f"\n\033[91mRemoval plan: {', '.join(plan['labels'])}\033[0m")
+    for title, items in (
+            ("Source installs to uninstall", plan["make_uninstall"]),
+            ("Tool directories (including any data inside them)", plan["trees"]),
+            ("Installed files", plan["files"]),
+            ("Tool data", plan["data"])):
+        if items:
+            print(f"\n  {title}:")
+            for item in items:
+                print(f"    {item}")
+    for title, items in (
+            ("apt packages", plan["apt"]),
+            ("Python packages", [n for n, _ in plan["pip"]]),
+            ("pipx tools", plan["pipx"]),
+            ("Keeping (system, base, or used by something else)", plan["keep"] + plan["notes"])):
+        if items:
+            print(f"\n  {title} ({len(items)}):\n    " + ", ".join(items))
+
+def remove_categories(slugs):
+    """Remove deselected categories after one confirmation. Returns False if the operator
+    declines, in which case nothing has changed. Fail-soft: a category stays in the
+    manifest if any step failed, so deselecting it again retries the leftovers."""
+    print("\nWorking out what can be removed safely (this can take a minute)...")
+    # Prime sudo with a visible prompt; the queries below capture their output.
+    if subprocess.run("sudo -v", shell=True).returncode != 0:
+        print("sudo is required to remove tools. Nothing was changed.")
+        return False
+    plan = plan_removal(sorted(slugs))
+    _print_removal_plan(plan)
+    print("\n\033[91mThis permanently deletes the tools and their data, including engagement "
+          "data.\033[0m")
+    if input("Type 'yes' to remove: ").strip().lower() != "yes":
+        print("Removal cancelled. Nothing was changed.")
+        return False
+
+    stray = []
+    if plan["stray"]:
+        print("\nCaptures/loot from these tools were also found outside their directories:")
+        for path in plan["stray"]:
+            print(f"    {path}")
+        if input("Type 'yes' to delete these too: ").strip().lower() == "yes":
+            stray = plan["stray"]
+
+    print(f"\n=== Removing {', '.join(plan['labels'])} ===")
+    failures_before = len(FAILED_PACKAGES)
+    keep_trees = set()
+    for tree in plan["make_uninstall"]:
+        if not install_one("uninstall", f"cd {tree} && sudo make uninstall", os.path.basename(tree)):
+            keep_trees.add(tree)    # its Makefile is the only way to retry
+    if plan["make_uninstall"]:
+        run_command("sudo ldconfig")
+    for pkg in plan["pipx"]:
+        install_one("pipx remove", f"pipx uninstall {shlex.quote(pkg)}", pkg)
+    for name, scope in plan["pip"]:
+        sudo = "sudo -H " if scope == "system" else ""
+        install_one("pip remove", f"{sudo}pip3 uninstall -y{pip_flags()} {shlex.quote(name)}", name)
+    if plan["apt"]:
+        # One transaction, exact names, no autoremove: apt either does precisely what
+        # the plan listed or fails without touching anything.
+        install_one("apt remove", "sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y "
+                    + _quote_all(plan["apt"]), f"{len(plan['apt'])} package(s)")
+    for path in plan["trees"] + plan["files"] + plan["data"] + stray:
+        if path not in keep_trees:
+            _remove_path(path)
+    for group in plan["groups"]:
+        if subprocess.run(f"getent group {group}", shell=True, capture_output=True).returncode == 0:
+            run_command(f"sudo groupdel {group}")
+
+    if len(FAILED_PACKAGES) > failures_before:
+        print("\nRemoval finished with failures:")
+        for item in FAILED_PACKAGES[failures_before:]:
+            print(f"  - {item}")
+        print(f"Full errors: {LOG_PATH}\nThe category is still listed as installed; "
+              "deselect it again to retry.")
+    else:
+        manifest_forget(slugs)
+        print(f"\nRemoved: {', '.join(plan['labels'])}")
+    return True
+
 def install_toolkit_packages():
-    """Menu entry point: let the operator install all categories or a chosen subset,
-    then hand off to install_selected_categories()."""
-    selected = choose_categories(action="install")
+    """Menu entry point: let the operator check the categories this host should carry,
+    remove installed ones that were unchecked, then install the rest."""
+    selected = choose_categories(action="install or remove")
+    if selected is None:
+        print("Cancelled, returning to menu.")
+        return
+    deselected = ((read_manifest() or set()) & set(tool_categories())) - selected
+    if deselected and not remove_categories(deselected):
+        return
     if not selected:
-        print("No categories selected, returning to menu.")
+        if not deselected:
+            print("No categories selected, returning to menu.")
         return
     install_selected_categories(selected)
 
@@ -1696,8 +2337,8 @@ def update_toolsets():
     print_failure_summary()
 
 def choose_categories(action="install"):
-    """Interactive toggle checklist. Returns the set of selected category slugs,
-    or an empty set if the operator backs out. Pre-seeds current state from the
+    """Interactive toggle checklist. Returns the set of selected category slugs
+    (possibly empty: everything unchecked), or None if the operator backs out. Pre-seeds current state from the
     manifest so re-running shows what is already installed. 'A' = all, numbers
     toggle, Enter/blank confirms, 'q' cancels."""
     cats = tool_categories()
@@ -1711,8 +2352,12 @@ def choose_categories(action="install"):
         print(f"\n\033[91mSelect tool categories to {action}:\033[0m")
         for i, slug in enumerate(order, 1):
             mark = "x" if slug in selected else " "
-            tag = "  (installed)" if slug in already else ""
+            tag = ""
+            if slug in already:
+                tag = ("  (installed)" if slug in selected
+                       else "  \033[91m(installed - WILL BE REMOVED)\033[0m")
             print(f"  [{mark}] {i:>2} - {cats[slug]['label']}{tag}")
+        print("  Unchecking an installed category removes its tools and their data.")
         print("   A - select all")
         print("   N - select none")
         print("   Enter - confirm selection")
@@ -1721,7 +2366,7 @@ def choose_categories(action="install"):
         raw = input("Toggle # / A / N / Enter / q: ").strip().lower()
 
         if raw == "q":
-            return set()
+            return None
         if raw == "":
             return selected
         if raw == "a":
@@ -1751,7 +2396,7 @@ def main_menu():
 
     while True:
         print("\033[91m1 - Install Base Toolkit Dependencies\033[0m")
-        print("\033[91m2 - Install Toolkit Packages (all or selected categories)\033[0m")
+        print("\033[91m2 - Install / Remove Toolkit Packages (all or selected categories)\033[0m")
         print("\033[91m3 - Install Weakpass Dictionary for Password Cracking (30G)\033[0m")
         print("\033[91m4 - Update Toolsets\033[0m")
         print("\033[91m0 - Exit\033[0m")

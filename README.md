@@ -8,7 +8,7 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 
 | Path | Contents |
 | --- | --- |
-| `vapt-installer.py` | Menu-driven installer and updater for the full tool environment |
+| `vapt-installer.py` | Menu-driven installer, updater, and category remover for the full tool environment |
 | `automation/` | Deterministic network exploitation orchestrator (nmap plus Metasploit) |
 | `browser-automation/` | MITM browser autopwn orchestrator (bettercap, Responder, browser_autopwn2) |
 | `darkweb-recon/` | Tor-based dark web hunting and monitoring console with leak-site tracking, severity scoring and DefectDojo export |
@@ -25,7 +25,7 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 
 - Ubuntu 22
 - Internet connection
-- Root or sudo access for tool installation
+- A normal user account with sudo access (the installer does not run as root)
 
 ### Quick Start
 
@@ -34,11 +34,13 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 git clone https://github.com/sec0ps/va-pt.git
 cd va-pt
 
-# Run the installer
-sudo python3 vapt-installer.py
+# Run the installer as your normal user (it calls sudo itself and refuses to run as root)
+python3 vapt-installer.py
 ```
 
 The installer provisions the `/vapt` directory structure, installs base system dependencies, pulls the security tool packages, optionally installs large wordlists, and provides a bulk update path to keep everything current. bettercap is pulled from the official GitHub release binary rather than built from source. Old directory layouts from previous installs are cleaned up automatically.
+
+To remove a tool category, open the package menu (option 2), uncheck the installed category, and confirm. The installer prints the full removal plan first, then removes that category's tools, the dependencies nothing else on the host uses, and the data those tools stored, including engagement data such as loot, logs, and captures. Packages the operating system, the base install, or another tool relies on are left in place.
 
 ## Core Automation Frameworks
 
