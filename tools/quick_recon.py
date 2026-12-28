@@ -6129,7 +6129,7 @@ class ReconAutomation:
 
                 try:
                     # Use specific fast sources instead of 'all' to avoid timeout
-                    fast_sources = 'baidu,bing,certspotter,crtsh,duckduckgo,hackertarget,otx,rapiddns,threatcrowd,urlscan,yahoo'
+                    fast_sources = 'baidu,certspotter,crtsh,duckduckgo,hackertarget,mojeek,otx,rapiddns,urlscan,yahoo'
 
                     self.print_info("Running theHarvester with fast sources (this may take 2-3 minutes)...")
 
@@ -6151,6 +6151,19 @@ class ReconAutomation:
 
                         # theHarvester writes to both stdout and stderr, check both
                         output = result.stdout + result.stderr
+
+                        # It refuses the whole run if any one source has been dropped
+                        # upstream. Take the named ones out and try once more.
+                        dropped = re.search(r'engines are not supported: \{([^}]*)\}', output)
+                        if dropped:
+                            bad = set(re.findall(r"'([^']+)'", dropped.group(1)))
+                            keep = [s for s in fast_sources.split(',') if s not in bad]
+                            self.print_warning("theHarvester no longer supports: "
+                                               f"{', '.join(sorted(bad))}. Retrying without them.")
+                            command[command.index('-b') + 1] = ','.join(keep)
+                            result = subprocess.run(command, capture_output=True, text=True,
+                                                    timeout=300, check=False)
+                            output = result.stdout + result.stderr
 
                         # Detect an environment/interpreter mismatch (e.g. a Python
                         # floor the system interpreter does not meet, or theHarvester's
@@ -6218,7 +6231,7 @@ class ReconAutomation:
 
                 self.print_warning("theHarvester not found. Set THEHARVESTER_BIN or 'theharvester_path' in "
                                    "the config to its binary, or install it in its own environment "
-                                   "(for example: pipx install theHarvester).")
+                                   "(vapt-installer.py, OSINT category).")
                 return None
 
     def _scrape_emails_from_web(self) -> List[str]:

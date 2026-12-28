@@ -520,15 +520,192 @@ def cleanup_old_directories():
         run_command(f"rm -rf {old_responder_dir}")
         print("Old Responder directory removed. Replaced by Responder-NG.")
 
-def check_and_install(repo_url, install_dir, setup_commands=None):
+def _artifact_present(ready):
+    """True if `ready` exists: an absolute or ~ path, or a command name on PATH."""
+    if ready.startswith(("/", "~")):
+        return os.path.exists(os.path.expanduser(ready))
+    return shutil.which(ready) is not None
+
+def check_and_install(repo_url, install_dir, setup_commands=None, ready=None):
+    """Clone a tool and run its setup commands. `ready` names the artifact that proves the
+    tool is usable (see _artifact_present). With it, setup also runs on an existing clone
+    whose artifact is missing, stops at the first failing command, and is reported as a
+    failure if the artifact does not appear. Without it, setup runs on a new clone only."""
     if not os.path.exists(install_dir):
         print(f"Installing {os.path.basename(install_dir)}")
-    if ensure_clone(repo_url, install_dir) != "cloned":
+    state = ensure_clone(repo_url, install_dir)
+    if state is None:
         return
+    if state == "present":
+        if not ready or _artifact_present(ready):
+            return
+        print(f"Building {os.path.basename(install_dir)} (cloned earlier, never built)")
 
-    if setup_commands:
-        for command in setup_commands:
-            run_command(f"cd {install_dir} && {command}")
+    for command in setup_commands or []:
+        if not run_command(f"cd {install_dir} && {command}") and ready:
+            break
+    if ready and not _artifact_present(ready):
+        print(f"  WARNING: {os.path.basename(install_dir)} did not build (see {LOG_PATH})")
+        FAILED_PACKAGES.append(f"build: {os.path.basename(install_dir)}")
+
+GO = "/usr/local/go/bin/go"
+
+def _go_install(target, output, env=""):
+    """Shell command: build a Go package in the current tree, install it to /usr/local/bin."""
+    return (f"CGO_ENABLED=0 {env}{GO} build -trimpath -ldflags '-s -w' -o {output} {target} && "
+            f"sudo install -m 755 {output} /usr/local/bin/{output}")
+
+def _wrapper(name, command):
+    """Shell command: put a launcher for `command` in /usr/local/bin/<name>, for tools that
+    have to run from their own directory or interpreter."""
+    script = f'#!/bin/sh\nexec {command} "$@"\n'
+    return (f"printf %s {shlex.quote(script)} | sudo tee /usr/local/bin/{name} >/dev/null && "
+            f"sudo chmod 755 /usr/local/bin/{name}")
+
+def fetch_release(url, dest):
+    """Download a release asset to `dest`, retrying, replacing the old copy only once the
+    new one is complete. HTTP errors count as failures instead of being saved as a file."""
+    part = f"{dest}.part"
+    if (run_command(f"curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 "
+                    f"-o {shlex.quote(part)} {shlex.quote(url)}")
+            and os.path.getsize(part) > 0):
+        os.replace(part, dest)
+        return True
+    if os.path.exists(part):
+        os.remove(part)
+    return False
+
+def release_versions(repo_url, limit=3):
+    """Newest final release versions of a repo from its tags, without the API rate limit.
+    More than one, because a tag can exist before its assets are uploaded."""
+    out = subprocess.run(["git", "ls-remote", "--tags", "--refs", repo_url],
+                         capture_output=True, text=True,
+                         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout
+    found = set(re.findall(r"refs/tags/v(\d+(?:\.\d+)+)$", out, re.M))
+    return sorted(found, key=_ver_tuple, reverse=True)[:limit]
+
+def _install_versioned(name, repo_url, base, unpack):
+    """Install or refresh a tool shipped as a versioned release asset under `base`.
+    `unpack(version)` fetches one version and returns True once it is in place. The
+    installed version is kept in <base>/.version so an unchanged release is skipped."""
+    stamp = f"{base}/.version"
+    current = open(stamp).read().strip() if os.path.exists(stamp) else ""
+    versions = release_versions(repo_url)
+    if current and (not versions or current == versions[0]):
+        return
+    os.makedirs(base, exist_ok=True)
+    for version in versions:
+        if version == current:
+            return
+        print(f"Installing {name} {version}")
+        if unpack(version):
+            with open(stamp, "w") as f:
+                f.write(version)
+            return
+    print(f"  WARNING: {name} was not installed (see {LOG_PATH})")
+    FAILED_PACKAGES.append(f"release: {name}")
+
+def install_jadx():
+    """jadx (DEX to Java decompiler, CLI and GUI) from the official release zip."""
+    base = "/vapt/mobile/jadx"
+    url = "https://github.com/skylot/jadx"
+
+    def unpack(version):
+        archive = f"/tmp/jadx-{version}.zip"
+        if not fetch_release(f"{url}/releases/download/v{version}/jadx-{version}.zip", archive):
+            return False
+        ok = (run_command(f"rm -rf {base}/bin {base}/lib && 7z x -y -o{base} {archive}")
+              and run_command(f"chmod 755 {base}/bin/jadx {base}/bin/jadx-gui")
+              and run_command(_wrapper("jadx", f"{base}/bin/jadx"))
+              and run_command(_wrapper("jadx-gui", f"{base}/bin/jadx-gui")))
+        os.remove(archive)
+        return ok
+
+    _install_versioned("jadx", url, base, unpack)
+
+def install_apktool():
+    """Apktool from the official release jar; the Ubuntu package is years behind."""
+    base = "/vapt/mobile/apktool"
+    url = "https://github.com/iBotPeaches/Apktool"
+
+    def unpack(version):
+        return (fetch_release(f"{url}/releases/download/v{version}/apktool_{version}.jar",
+                              f"{base}/apktool.jar")
+                and run_command(_wrapper("apktool", f"java -jar {base}/apktool.jar")))
+
+    _install_versioned("apktool", url, base, unpack)
+
+def install_adb():
+    missing = filter_uninstalled_apt(["adb"])
+    if missing:
+        apt_install(missing)
+
+PEASS_DIR = "/vapt/exploits/PEASS-ng"
+
+def fetch_peass(refresh=False):
+    """linPEAS / winPEAS release builds, staged for upload to targets. The repo itself holds
+    only the pieces they are assembled from, so the published assets are what gets used."""
+    os.makedirs(PEASS_DIR, exist_ok=True)
+    base = "https://github.com/peass-ng/PEASS-ng/releases/latest/download"
+    for name in ("linpeas.sh", "winPEASany.exe", "winPEASx64.exe", "winPEAS.bat"):
+        dest = f"{PEASS_DIR}/{name}"
+        if os.path.exists(dest) and not refresh:
+            continue
+        print(f"Fetching {name}")
+        if not fetch_release(f"{base}/{name}", dest):
+            print(f"  WARNING: could not download {name} (see {LOG_PATH})")
+            FAILED_PACKAGES.append(f"release: {name}")
+    if os.path.exists(f"{PEASS_DIR}/linpeas.sh"):
+        os.chmod(f"{PEASS_DIR}/linpeas.sh", 0o755)
+
+def update_peass():
+    fetch_peass(refresh=True)
+
+THEHARVESTER_REPO = "git+https://github.com/laramies/theHarvester"
+
+def install_theharvester():
+    """theHarvester needs a newer Python than any supported Ubuntu ships (3.14 as of late
+    2026). uv installs it in its own environment with a matching private interpreter, so
+    the system Python is untouched. Lands in ~/.local/bin, where quick_recon.py looks."""
+    if _artifact_present("~/.local/bin/theHarvester"):
+        return
+    pipx_install(["uv"])
+    install_one("uv", f"~/.local/bin/uv tool install --python 3.14 {THEHARVESTER_REPO}",
+                "theHarvester")
+
+def update_theharvester():
+    if not _artifact_present("~/.local/bin/theHarvester"):
+        install_theharvester()
+        return
+    print("Updating theHarvester")
+    run_command("~/.local/bin/uv tool upgrade theHarvester")
+
+def install_entra_tools():
+    """ROADtools: roadrecon (Entra ID collection and exploration), roadtx (token handling)."""
+    pipx_install(["roadrecon", "roadtx"])
+
+def install_testssl_deps():
+    """hexdump and dig. In the base set too; repeated here for hosts whose base step ran
+    before testssl.sh was added."""
+    apt_install(filter_uninstalled_apt(["bsdextrautils", "bind9-dnsutils"]))
+
+def install_opencl_runtime():
+    """hashcat needs an OpenCL, CUDA, or HIP runtime. Install the CPU runtime only when
+    the host has no OpenCL driver at all, so a GPU vendor's driver is never touched."""
+    if not glob.glob("/etc/OpenCL/vendors/*.icd"):
+        apt_install(filter_uninstalled_apt(["ocl-icd-libopencl1", "pocl-opencl-icd"]))
+
+def install_bloodhound_ce():
+    """Prepare the host for BloodHound Community Edition, which runs as containers managed
+    by SpecterOps' bloodhound-cli (built from the category's clone_tools). The CLI needs
+    Compose v2; Ubuntu's docker-compose is the retired v1. The containers themselves are
+    not started here: that pulls several images and opens a console, which is the
+    operator's call, and Docker is off at boot by default on toolkit hosts."""
+    if subprocess.run("docker compose version", shell=True, capture_output=True).returncode != 0:
+        apt_install(filter_uninstalled_apt(["docker-compose-v2"]))
+    if not os.path.exists(os.path.expanduser("~/.config/bloodhound/docker-compose.yml")):
+        print("  BloodHound CE: run 'sudo systemctl start docker && bloodhound-cli install' "
+              "to pull the containers and get the admin password.")
 
 def fix_searchsploit_rc():
     """Repoint the exploitdb .searchsploit_rc at the real clone path and drop the Papers block. Idempotent."""
@@ -1076,6 +1253,8 @@ BASE_APT = [
     "build-essential", "bison", "libedit-dev", "libxml2-utils", "automake", "libtool",
     "pkg-config", "ethtool", "shtool",
     "libpcre3-dev", "libhwloc-dev", "libcmocka-dev",
+    # hexdump and dig: testssl.sh will not run without the first.
+    "bsdextrautils", "bind9-dnsutils",
     "tcpdump", "usbutils", "python3-dnspython", "python3-aiofiles",
     "python3-watchdog", "python3-pandas", "ldap-utils",
     # dual-use (wireless framework + general): kept in base on purpose.
@@ -1142,20 +1321,18 @@ def install_base_dependencies():
     pipx_install(["certipy-ad"], force=True)
 
     # AD attack tooling that does NTLM LDAP binds (bloodyAD, coercer, lsassy, DonPAPI,
-    # dploot) or ships its own CLI (bloodhound-python, ldeep, mitm6). Each lands in its
+    # dploot) or ships its own CLI (bloodhound-ce-python, ldeep, mitm6). Each lands in its
     # OWN isolated pipx venv for the SAME reason certipy-ad does above: a shared user-site
     # ldap3/impacket is exactly how certipy came to import a stale ldap3 and die on every
     # NTLM bind. An isolated venv resolves and pins its own current ldap3 + impacket and
     # cannot be shadowed by whatever else lands in user-site. `pipx upgrade-all` in
     # update_toolsets() keeps every one of these current on the update pass.
     #
-    # NOTE: "bloodhound" here is the LEGACY bloodhound-python collector, matched to the
-    # BloodHoundAD/BloodHound server cloned in the ad_windows category. If you move to
-    # BloodHound CE, swap this for "bloodhound-ce" (console script bloodhound-ce-python)
-    # AND repoint that clone at the SpecterOps/BloodHound repo, or the collector output
-    # will not match the server's import format.
+    # NOTE: "bloodhound-ce" is the collector for BloodHound Community Edition (console
+    # script bloodhound-ce-python). Its output does not import into the retired Legacy
+    # server, and the Legacy collector's output does not import into CE.
     ad_pipx = [
-        "bloodhound", "ldeep", "mitm6", "bloodyAD",
+        "bloodhound-ce", "ldeep", "mitm6", "bloodyAD",
         "coercer", "lsassy", "donpapi", "dploot",
     ]
     pipx_install(ad_pipx)
@@ -1404,12 +1581,13 @@ def tool_categories():
 
     Each category carries:
       label        - human name for menus and progress output
-      clone_tools  - (repo_url, install_dir, setup_commands) for check_and_install()
+      clone_tools  - (repo_url, install_dir, setup_commands[, ready]) for check_and_install()
       builders     - callables run on install for source-builds / release binaries
       updaters     - optional; callables run on update only, for trees a plain git pull
                      would break (Metasploit: local .ruby-version pin + re-bundle)
       update_paths - git-pull dirs on update (the clone_tools dirs that are plain pulls)
-      go_tools     - (name, path, build_cmd) rebuilt on update only when the pull changed
+      go_tools     - (name, path, build_cmd) compiled tools, Go or not, rebuilt on update
+                     only when the pull changed
       post         - callables run after this category's install/update (kismet upgrade,
                      searchsploit-rc fix)
       remove       - what deselecting the category has to undo beyond deleting its
@@ -1421,12 +1599,29 @@ def tool_categories():
                        apt_history - regex for apt command lines run by a tool's own
                                     setup script; what those installed is a candidate
                        pip / pipx - the tools' own distributions
+                       commands   - (path, label, command) run when path exists, for
+                                    state that has its own uninstaller
                        groups     - system groups the category created
                        data       - per-user data dirs, removed for operator and root
                        stray      - names of captures/loot written to arbitrary working
                                     directories; found and offered separately
                        keep_note  - printed when something is intentionally left
     """
+    PSPY_BUILD = (f"mkdir -p bin && CGO_ENABLED=0 GOARCH=amd64 {GO} build -ldflags '-s -w' -o bin/pspy64 . && "
+                  f"CGO_ENABLED=0 GOARCH=386 {GO} build -ldflags '-s -w' -o bin/pspy32 .")
+    TRIVY_BUILD = _go_install("./cmd/trivy", "trivy", "GOEXPERIMENT=jsonv2 ")
+    # Agents first: the binary on PATH marks the tool as built, so it has to come last.
+    LIGOLO_BUILD = ("mkdir -p agents && "
+                    f"CGO_ENABLED=0 GOOS=linux {GO} build -trimpath -ldflags '-s -w' -o agents/agent-linux-amd64 ./cmd/agent && "
+                    f"CGO_ENABLED=0 GOOS=windows {GO} build -trimpath -ldflags '-s -w' -o agents/agent-windows-amd64.exe ./cmd/agent && "
+                    + _go_install("./cmd/proxy", "ligolo-proxy"))
+    CHISEL_BUILD = ("mkdir -p agents && "
+                    f"CGO_ENABLED=0 GOOS=linux {GO} build -trimpath -ldflags '-s -w' -o agents/chisel-linux-amd64 . && "
+                    f"CGO_ENABLED=0 GOOS=windows {GO} build -trimpath -ldflags '-s -w' -o agents/chisel-windows-amd64.exe . && "
+                    + _go_install(".", "chisel"))
+    # Clean first: hashcat's plugins must match the core they were built with.
+    HASHCAT_BUILD = "make -s clean && make -s -j$(nproc) && sudo make -s install && sudo ldconfig"
+
     return {
         "exploitation": {
             "label": "Exploitation / C2",
@@ -1435,34 +1630,32 @@ def tool_categories():
                 ("https://gitlab.com/exploit-database/exploitdb.git", "/vapt/exploits/exploitdb", None),
                 ("https://github.com/Tantalum-Labs/Responder-NG.git", "/vapt/exploits/Responder-NG", None),
                 ("https://github.com/beefproject/beef.git", "/vapt/exploits/beef", None),
-                ("https://github.com/xFreed0m/ADFSpray.git", "/vapt/exploits/ADFSpray", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/gentilkiwi/mimikatz.git", "/vapt/exploits/mimikatz", None),
-                ("https://github.com/byt3bl33d3r/DeathStar.git", "/vapt/exploits/DeathStar", [f"{PIP} -r requirements.txt"]),
-                ("https://github.com/cobbr/Covenant.git", "/vapt/exploits/Covenant", None),
                 ("https://github.com/Ne0nd0g/merlin.git", "/vapt/exploits/merlin", ["sed -i '/^toolchain/d' go.mod", "PATH=/usr/local/go/bin:$PATH /usr/local/go/bin/go mod tidy", "PATH=/usr/local/go/bin:$PATH make"]),
-                ("https://github.com/byt3bl33d3r/SILENTTRINITY.git", "/vapt/exploits/SILENTTRINITY", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/MatheuZSecurity/D3m0n1z3dShell.git", "/vapt/exploits/D3m0n1z3dShell", ["chmod +x demonizedshell.sh"]),
+                # pspy: watch processes on a Linux target without root. Static builds, to upload.
+                ("https://github.com/DominicBreuker/pspy.git", "/vapt/exploits/pspy", [PSPY_BUILD], "/vapt/exploits/pspy/bin/pspy64"),
             ],
-            "builders": [build_metasploit],
+            "builders": [build_metasploit, fetch_peass],
             # metasploit-framework is deliberately absent from update_paths: its pull has
             # to step around the local .ruby-version pin and re-bundle afterward.
-            "updaters": [update_metasploit],
+            "updaters": [update_metasploit, update_peass],
             "update_paths": [
                 "/vapt/exploits/social-engineer-toolkit",
-                "/vapt/exploits/ADFSpray", "/vapt/exploits/beef", "/vapt/exploits/DeathStar",
+                "/vapt/exploits/beef",
                 "/vapt/exploits/mimikatz", "/vapt/exploits/Responder-NG",
-                "/vapt/exploits/exploitdb", "/vapt/exploits/Covenant",
-                "/vapt/exploits/SILENTTRINITY", "/vapt/exploits/D3m0n1z3dShell",
+                "/vapt/exploits/exploitdb", "/vapt/exploits/D3m0n1z3dShell",
             ],
             "go_tools": [
                 ("merlin", "/vapt/exploits/merlin",
                  "sed -i '/^toolchain/d' go.mod && PATH=/usr/local/go/bin:$PATH /usr/local/go/bin/go mod tidy && PATH=/usr/local/go/bin:$PATH make"),
+                ("pspy", "/vapt/exploits/pspy", PSPY_BUILD),
             ],
             # exploitdb's upstream .searchsploit_rc points at /opt/exploitdb; a pull can
             # restore it, so the correction re-applies on both install and update.
             "post": [fix_searchsploit_rc],
             "remove": {
-                "trees": [MSF_DIR],
+                "trees": [MSF_DIR, PEASS_DIR],
                 "data": [".msf4", ".set"],
                 "keep_note": "bettercap (installed by the base step)",
             },
@@ -1520,14 +1713,15 @@ def tool_categories():
         "container_cloud": {
             "label": "Container & cloud",
             "clone_tools": [
-                ("https://github.com/aquasecurity/trivy.git", "/vapt/cloud/trivy", None),
+                ("https://github.com/aquasecurity/trivy.git", "/vapt/cloud/trivy", [TRIVY_BUILD], "/usr/local/bin/trivy"),
                 ("https://github.com/RhinoSecurityLabs/pacu.git", "/vapt/cloud/pacu", ["pipx install /vapt/cloud/pacu"]),
             ],
             "builders": [],
-            "update_paths": ["/vapt/cloud/trivy", "/vapt/cloud/pacu"],
-            "go_tools": [],
+            "update_paths": ["/vapt/cloud/pacu"],
+            "go_tools": [("trivy", "/vapt/cloud/trivy", TRIVY_BUILD)],
             "post": [],
             "remove": {
+                "files": ["/usr/local/bin/trivy"],
                 "pipx": ["pacu"],
                 "data": [".local/share/pacu", ".cache/trivy"],
             },
@@ -1535,7 +1729,10 @@ def tool_categories():
         "ad_windows": {
             "label": "Active Directory / Windows",
             "clone_tools": [
-                ("https://github.com/BloodHoundAD/BloodHound.git", "/vapt/ad_windows/BloodHound", None),
+                # BloodHound Community Edition: the CLI installs and runs the CE containers.
+                ("https://github.com/SpecterOps/bloodhound-cli.git", "/vapt/ad_windows/bloodhound-cli", [_go_install(".", "bloodhound-cli")], "/usr/local/bin/bloodhound-cli"),
+                # AzureHound: Entra ID / Azure collector for BloodHound CE.
+                ("https://github.com/SpecterOps/AzureHound.git", "/vapt/ad_windows/AzureHound", [_go_install(".", "azurehound")], "/usr/local/bin/azurehound"),
                 ("https://github.com/mattifestation/PowerSploit.git", "/vapt/ad_windows/PowerSploit", None),
                 ("https://github.com/CroweCybersecurity/ps1encode.git", "/vapt/ad_windows/ps1encode", None),
                 ("https://github.com/Kevin-Robertson/Invoke-TheHash.git", "/vapt/ad_windows/Invoke-TheHash", None),
@@ -1575,9 +1772,9 @@ def tool_categories():
                 # site-takeover relay. The SCCM attack surface is otherwise uncovered here.
                 ("https://github.com/garrettfoster13/sccmhunter.git", "/vapt/ad_windows/sccmhunter", [f"{PIP} -r requirements.txt"]),
             ],
-            "builders": [],
+            "builders": [install_bloodhound_ce, install_entra_tools],
             "update_paths": [
-                "/vapt/ad_windows/BloodHound", "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
+                "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
                 "/vapt/ad_windows/Invoke-TheHash", "/vapt/ad_windows/PowerShdll",
                 "/vapt/ad_windows/Rubeus", "/vapt/ad_windows/ldapdomaindump", "/vapt/ad_windows/evil-winrm-py",
                 # PetitPotam is a plain script: pull only, no rebuild. kerbrute is NOT here - it is
@@ -1595,13 +1792,20 @@ def tool_categories():
                 # actually changed something (git_pull_changed gate in update_toolsets()).
                 ("kerbrute", "/vapt/ad_windows/kerbrute",
                  "/usr/local/go/bin/go build -o kerbrute . && sudo install -m 755 kerbrute /usr/local/bin/kerbrute"),
+                ("bloodhound-cli", "/vapt/ad_windows/bloodhound-cli", _go_install(".", "bloodhound-cli")),
+                ("azurehound", "/vapt/ad_windows/AzureHound", _go_install(".", "azurehound")),
             ],
             "post": [],
             "remove": {
-                "files": ["/usr/local/bin/kerbrute"],
+                "files": ["/usr/local/bin/kerbrute", "/usr/local/bin/bloodhound-cli",
+                          "/usr/local/bin/azurehound"],
                 "pip": ["evil-winrm-py"],
-                "pipx": ["ldapdomaindump"],
-                "data": [".sccmhunter"],
+                "pipx": ["ldapdomaindump", "roadrecon", "roadtx"],
+                # The collected AD data lives in Docker volumes, not in the config dir.
+                "commands": [("~/.config/bloodhound/docker-compose.yml",
+                              "BloodHound CE containers and database", BLOODHOUND_DOWN)],
+                "data": [".sccmhunter", ".config/bloodhound", ".config/azurehound",
+                         ".roadtools"],
             },
         },
         "mobile": {
@@ -1610,11 +1814,16 @@ def tool_categories():
                 ("https://github.com/MobSF/Mobile-Security-Framework-MobSF.git", "/vapt/mobile/MobSF", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/sensepost/objection.git", "/vapt/mobile/objection", [f"{PIP} objection"]),
             ],
-            "builders": [],
+            "builders": [install_adb, install_jadx, install_apktool],
+            "updaters": [install_jadx, install_apktool],
             "update_paths": ["/vapt/mobile/MobSF", "/vapt/mobile/objection"],
             "go_tools": [],
             "post": [],
             "remove": {
+                "trees": ["/vapt/mobile/jadx", "/vapt/mobile/apktool"],
+                "files": ["/usr/local/bin/jadx", "/usr/local/bin/jadx-gui",
+                          "/usr/local/bin/apktool"],
+                "apt": ["adb"],
                 "pip": ["objection"],
                 "data": [".MobSF", ".objection"],
             },
@@ -1624,15 +1833,22 @@ def tool_categories():
             "clone_tools": [
                 ("https://github.com/robertdavidgraham/masscan.git", "/vapt/network/masscan", ["make"]),
                 ("https://github.com/OWASP/Amass.git", "/vapt/network/Amass", ["/usr/local/go/bin/go install -v ./cmd/amass/..."]),
+                # Pivoting. The attacker side goes on PATH; the agents/ directories hold the
+                # Linux and Windows builds to upload to the pivot host.
+                ("https://github.com/nicocha30/ligolo-ng.git", "/vapt/network/ligolo-ng", [LIGOLO_BUILD], "/usr/local/bin/ligolo-proxy"),
+                ("https://github.com/jpillora/chisel.git", "/vapt/network/chisel", [CHISEL_BUILD], "/usr/local/bin/chisel"),
             ],
             "builders": [],
             "update_paths": ["/vapt/network/masscan"],
             "go_tools": [
                 ("amass", "/vapt/network/Amass", "/usr/local/go/bin/go install -v ./cmd/amass/..."),
+                ("ligolo-ng", "/vapt/network/ligolo-ng", LIGOLO_BUILD),
+                ("chisel", "/vapt/network/chisel", CHISEL_BUILD),
             ],
             "post": [],
             "remove": {
-                "files": ["~/go/bin/amass"],
+                "files": ["~/go/bin/amass", "/usr/local/bin/ligolo-proxy",
+                          "/usr/local/bin/chisel"],
                 "data": [".config/amass"],
             },
         },
@@ -1642,18 +1858,19 @@ def tool_categories():
             # 'dictionaries' category because it is multiple GB of static data.
             "label": "Password cracking",
             "clone_tools": [
-                ("https://github.com/hashcat/hashcat.git", "/vapt/passwords/hashcat", None),
+                ("https://github.com/hashcat/hashcat.git", "/vapt/passwords/hashcat", [HASHCAT_BUILD], "/usr/local/bin/hashcat"),
                 ("https://github.com/digininja/CeWL.git", "/vapt/passwords/CeWL", None),
             ],
-            "builders": [build_johntheripper],
+            "builders": [build_johntheripper, install_opencl_runtime],
             "update_paths": [
-                "/vapt/passwords/JohnTheRipper", "/vapt/passwords/hashcat",
-                "/vapt/passwords/CeWL",
+                "/vapt/passwords/JohnTheRipper", "/vapt/passwords/CeWL",
             ],
-            "go_tools": [],
+            "go_tools": [("hashcat", "/vapt/passwords/hashcat", HASHCAT_BUILD)],
             "post": [],
             "remove": {
                 "trees": ["/vapt/passwords/JohnTheRipper"],
+                "make_uninstall": ["/vapt/passwords/hashcat"],
+                "files": ["/usr/local/lib/libhashcat.so"],    # left by its uninstall target
                 "data": [".john", ".hashcat", ".local/share/hashcat"],
             },
         },
@@ -1686,36 +1903,40 @@ def tool_categories():
                 ("https://github.com/hausec/PowerZure.git", "/vapt/audit/PowerZure", None),
                 ("https://github.com/PlumHound/PlumHound.git", "/vapt/audit/PlumHound", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/wireghoul/graudit.git", "/vapt/audit/graudit", None),
+                ("https://github.com/trufflesecurity/trufflehog.git", "/vapt/audit/trufflehog", [_go_install(".", "trufflehog")], "/usr/local/bin/trufflehog"),
             ],
             "builders": [],
             "update_paths": ["/vapt/audit/PowerZure", "/vapt/audit/PlumHound", "/vapt/audit/graudit"],
-            "go_tools": [],
+            "go_tools": [("trufflehog", "/vapt/audit/trufflehog", _go_install(".", "trufflehog"))],
             "post": [],
+            "remove": {
+                "files": ["/usr/local/bin/trufflehog"],
+            },
         },
         "vulnerability_scanners": {
             "label": "Vulnerability scanners",
             "clone_tools": [
                 ("https://github.com/sqlmapproject/sqlmap.git", "/vapt/scanners/sqlmap", None),
                 ("https://github.com/nmap/nmap.git", "/vapt/scanners/nmap", ["./configure --without-zenmap --without-ndiff", "make", "sudo make install"]),
-                ("https://github.com/makefu/dnsmap.git", "/vapt/scanners/dnsmap", ["gcc -o dnsmap dnsmap.c"]),
                 ("https://github.com/fwaeytens/dnsenum.git", "/vapt/scanners/dnsenum", None),
                 ("https://github.com/nccgroup/cisco-SNMP-enumeration.git", "/vapt/scanners/cisco-SNMP-enumeration", None),
-                ("https://github.com/aas-n/spraykatz.git", "/vapt/scanners/spraykatz", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/p0dalirius/pyFindUncommonShares.git", "/vapt/scanners/pyFindUncommonShares", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/CiscoCXSecurity/enum4linux.git", "/vapt/scanners/enum4linux", None),
+                ("https://github.com/testssl/testssl.sh.git", "/vapt/scanners/testssl.sh", [_wrapper("testssl.sh", "/vapt/scanners/testssl.sh/testssl.sh")], "/usr/local/bin/testssl.sh"),
             ],
-            "builders": [],
+            "builders": [install_testssl_deps],
             # fierce is a pip package, not a cloned repo, so it is not pulled here.
             "update_paths": [
                 "/vapt/scanners/sqlmap", "/vapt/scanners/nmap",
-                "/vapt/scanners/dnsmap", "/vapt/scanners/dnsenum",
-                "/vapt/scanners/cisco-SNMP-enumeration", "/vapt/scanners/spraykatz",
+                "/vapt/scanners/dnsenum",
+                "/vapt/scanners/cisco-SNMP-enumeration", "/vapt/scanners/testssl.sh",
                 "/vapt/scanners/pyFindUncommonShares", "/vapt/scanners/enum4linux",
             ],
             "go_tools": [],
             "post": [],
             "remove": {
                 "make_uninstall": ["/vapt/scanners/nmap"],
+                "files": ["/usr/local/bin/testssl.sh"],
                 "data": [".local/share/sqlmap", ".sqlmap"],
             },
         },
@@ -1724,22 +1945,33 @@ def tool_categories():
             "clone_tools": [
                 ("https://github.com/lanmaster53/recon-ng.git", "/vapt/intel/recon-ng", [f"{PIP} -r REQUIREMENTS"]),
                 ("https://github.com/smicallef/spiderfoot.git", "/vapt/intel/spiderfoot", [f"{PIP} -r requirements.txt"]),
-                ("https://github.com/nccgroup/scrying.git", "/vapt/intel/scrying", None),
-                ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness", None),
+                ("https://github.com/sensepost/gowitness.git", "/vapt/intel/gowitness", [_go_install(".", "gowitness")], "/usr/local/bin/gowitness"),
+                # EyeWitness: its setup.sh builds a venv in the tree and installs Chromium
+                # plus chromedriver from apt.
+                ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness",
+                 ["sudo bash setup/setup.sh",
+                  _wrapper("eyewitness", "/vapt/intel/EyeWitness/eyewitness-venv/bin/python "
+                           "/vapt/intel/EyeWitness/Python/EyeWitness.py")],
+                 "/usr/local/bin/eyewitness"),
                 ("https://github.com/l4rm4nd/LinkedInDumper.git", "/vapt/intel/LinkedInDumper", [f"{PIP} -r requirements.txt"]),
                 ("https://github.com/OsmanKandemir/indicator-intelligence.git", "/vapt/intel/indicator-intelligence", [f"{PIP} -r requirements.txt", f"sudo {PIP} ."]),
             ],
-            "builders": [],
+            "builders": [install_chrome_headless, install_theharvester],
+            "updaters": [update_theharvester],
             "update_paths": [
                 "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot",
-                "/vapt/intel/scrying", "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
+                "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
                 "/vapt/intel/indicator-intelligence",
             ],
-            "go_tools": [],
+            "go_tools": [("gowitness", "/vapt/intel/gowitness", _go_install(".", "gowitness"))],
             "post": [],
             "remove": {
+                "files": ["/usr/local/bin/gowitness", "/usr/local/bin/eyewitness"],
                 "pip": ["IndicatorIntelligence"],
-                "data": [".recon-ng", ".spiderfoot"],
+                "commands": [("~/.local/share/uv/tools/theharvester", "theHarvester",
+                              "~/.local/bin/uv tool uninstall theHarvester")],
+                "data": [".recon-ng", ".spiderfoot", ".theHarvester"],
+                "keep_note": "Chromium (in use as a desktop browser), uv",
             },
         },
         "wireless": {
@@ -2111,7 +2343,7 @@ def _plan_pip(slugs, specs, cats, scan):
             deps |= set(recorded[slug]) & set(dists)
         # Installs that predate provenance records: a tool's requirements, provided pip
         # put them there right after that tool was cloned.
-        for _, tree, setup in cats[slug]["clone_tools"]:
+        for _, tree, setup, *_ in cats[slug]["clone_tools"]:
             names = set()
             for cmd in setup or []:
                 m = re.search(r"-r (\S+)", cmd)
@@ -2189,7 +2421,8 @@ def _remove_path(path):
     home = os.path.expanduser("~")
     allowed = (path.startswith("/vapt/") and path.count("/") >= 3
                or any(path.startswith(p + "/") for p in
-                      (home, "/root", "/usr/local/bin", "/etc/apt/sources.list.d",
+                      (home, "/root", "/usr/local/bin", "/usr/local/lib",
+                       "/etc/apt/sources.list.d",
                        "/etc/apt/keyrings", os.getcwd())))
     if not allowed or path in (home, f"{home}/.config", f"{home}/.local", f"{home}/.cache"):
         print(f"  REFUSED: {path} is outside the toolkit's removal paths")
@@ -2203,9 +2436,16 @@ def _remove_path(path):
     FAILED_PACKAGES.append(f"remove: {path}")
     return False
 
-def plan_removal(slugs):
+# Removes the CE containers, images, and volumes, then leaves Docker as it was found.
+BLOODHOUND_DOWN = (
+    'was=$(systemctl is-active docker); [ "$was" = active ] || sudo systemctl start docker; '
+    "sudo docker compose -f ~/.config/bloodhound/docker-compose.yml down --rmi all -v "
+    '--remove-orphans; rc=$?; [ "$was" = active ] || sudo systemctl stop docker docker.socket; '
+    "exit $rc")
+
+def plan_removal(slugs, cats=None):
     """Work out everything that removing `slugs` would take off this host. Read-only."""
-    cats = tool_categories()
+    cats = cats or tool_categories()
     specs = {s: cats[s].get("remove", {}) for s in slugs}
 
     def collect(key):
@@ -2230,6 +2470,8 @@ def plan_removal(slugs):
     return {
         "slugs": slugs,
         "labels": [cats[s]["label"] for s in slugs],
+        "commands": [(label, cmd) for path, label, cmd in collect("commands")
+                     if os.path.exists(os.path.expanduser(path))],
         "make_uninstall": [t for t in collect("make_uninstall") if os.path.exists(f"{t}/Makefile")],
         "trees": [t for t in trees if os.path.lexists(t)],
         "files": [f for f in files if os.path.lexists(f)],
@@ -2246,6 +2488,7 @@ def plan_removal(slugs):
 def _print_removal_plan(plan):
     print(f"\n\033[91mRemoval plan: {', '.join(plan['labels'])}\033[0m")
     for title, items in (
+            ("Uninstall first", [label for label, _ in plan["commands"]]),
             ("Source installs to uninstall", plan["make_uninstall"]),
             ("Tool directories (including any data inside them)", plan["trees"]),
             ("Installed files", plan["files"]),
@@ -2262,8 +2505,8 @@ def _print_removal_plan(plan):
         if items:
             print(f"\n  {title} ({len(items)}):\n    " + ", ".join(items))
 
-def remove_categories(slugs):
-    """Remove deselected categories after one confirmation. Returns False if the operator
+def remove_categories(slugs, cats=None):
+    """Remove deselected categories (or, given `cats`, retired tools) after one confirmation. Returns False if the operator
     declines, in which case nothing has changed. Fail-soft: a category stays in the
     manifest if any step failed, so deselecting it again retries the leftovers."""
     print("\nWorking out what can be removed safely (this can take a minute)...")
@@ -2271,7 +2514,7 @@ def remove_categories(slugs):
     if subprocess.run("sudo -v", shell=True).returncode != 0:
         print("sudo is required to remove tools. Nothing was changed.")
         return False
-    plan = plan_removal(sorted(slugs))
+    plan = plan_removal(sorted(slugs), cats)
     _print_removal_plan(plan)
     print("\n\033[91mThis permanently deletes the tools and their data, including engagement "
           "data.\033[0m")
@@ -2290,6 +2533,12 @@ def remove_categories(slugs):
     print(f"\n=== Removing {', '.join(plan['labels'])} ===")
     failures_before = len(FAILED_PACKAGES)
     keep_trees = set()
+    for label, command in plan["commands"]:
+        install_one("uninstall", command, label)
+    if len(FAILED_PACKAGES) > failures_before:
+        # Their config is needed to try again, so nothing else is removed yet.
+        print(f"\nStopped before deleting anything else. Full errors: {LOG_PATH}")
+        return True
     for tree in plan["make_uninstall"]:
         if not install_one("uninstall", f"cd {tree} && sudo make uninstall", os.path.basename(tree)):
             keep_trees.add(tree)    # its Makefile is the only way to retry
@@ -2316,16 +2565,49 @@ def remove_categories(slugs):
         print("\nRemoval finished with failures:")
         for item in FAILED_PACKAGES[failures_before:]:
             print(f"  - {item}")
-        print(f"Full errors: {LOG_PATH}\nThe category is still listed as installed; "
-              "deselect it again to retry.")
+        print(f"Full errors: {LOG_PATH}")
+        if not cats:
+            print("The category is still listed as installed; deselect it again to retry.")
     else:
-        manifest_forget(slugs)
+        if not cats:
+            manifest_forget(slugs)
         print(f"\nRemoved: {', '.join(plan['labels'])}")
     return True
+
+def offer_retired_removal():
+    """Offer to remove tools an earlier toolkit version installed and this one no longer
+    carries, through the same plan-and-confirm path as a deselected category. Asked again
+    on the next install or update pass if declined."""
+    req = [f"{PIP} -r requirements.txt"]
+    retired = [
+        ("Covenant", "/vapt/exploits/Covenant", None),
+        ("SILENTTRINITY", "/vapt/exploits/SILENTTRINITY", req),
+        ("DeathStar", "/vapt/exploits/DeathStar", req),
+        ("ADFSpray", "/vapt/exploits/ADFSpray", req),
+        ("spraykatz", "/vapt/scanners/spraykatz", req),
+        ("dnsmap", "/vapt/scanners/dnsmap", None),
+        ("scrying (replaced by gowitness)", "/vapt/intel/scrying", None),
+        ("BloodHound Legacy (replaced by Community Edition)", "/vapt/ad_windows/BloodHound", None),
+    ]
+    present = [t for t in retired if os.path.exists(t[1])]
+    names = [t[0] for t in present]
+    pipx = ["bloodhound"] if "bloodhound" in pipx_installed() else []
+    if pipx:
+        names.append("bloodhound-python (Legacy collector)")
+    if not names:
+        return
+    print("\nThese installed tools have been retired from the toolkit:")
+    for name in names:
+        print(f"  - {name}")
+    if input("Review their removal now? (y/N): ").strip().lower() != "y":
+        return
+    remove_categories({"retired"}, {"retired": {
+        "label": "Retired tools", "clone_tools": present, "remove": {"pipx": pipx}}})
 
 def install_toolkit_packages():
     """Menu entry point: let the operator check the categories this host should carry,
     remove installed ones that were unchecked, then install the rest."""
+    offer_retired_removal()
     selected = choose_categories(action="install or remove")
     if selected is None:
         print("Cancelled, returning to menu.")
@@ -2344,6 +2626,7 @@ def update_toolsets():
     that skipped (e.g.) wireless never tries to pull or rebuild tools it never cloned.
     With no manifest (a pre-manifest install), fall back to updating every category -
     the old behavior - and record the full set so later runs are scoped."""
+    offer_retired_removal()
     _toolkit_path_env()
     cats = tool_categories()
 

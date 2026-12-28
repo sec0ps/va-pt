@@ -152,16 +152,35 @@ The installer provisions a broad third-party tool set across the following categ
 
 | Category | Tools |
 | --- | --- |
-| Exploitation | Metasploit, Covenant, Merlin, SILENTTRINITY, Impacket |
-| Web Application | Nikto, XSStrike, Dirsearch, FFUF, Kiterunner, OWASP ZAP, SQLMap, Burp Suite |
+| Exploitation | Metasploit, Merlin, Impacket |
+| Privilege Escalation | PEASS-ng (linPEAS, winPEAS), pspy |
+| Pivoting | ligolo-ng, chisel (proxy plus Linux and Windows agents) |
+| Web Application | Nikto, XSStrike, Dirsearch, FFUF, Kiterunner, OWASP ZAP, SQLMap, testssl.sh |
 | Network Scanning | Nmap, Masscan, Nuclei, Amass |
-| Active Directory | BloodHound, PowerSploit, Rubeus, Certipy, Impacket suite |
-| Mobile Security | MobSF, Objection |
+| Active Directory | BloodHound CE, PowerSploit, Rubeus, Certipy, Impacket suite |
+| Mobile Security | MobSF, Objection, jadx, Apktool, adb |
 | Cloud Security | Trivy, Checkov, Pacu, ScoutSuite |
+| Entra ID | ROADtools (roadrecon, roadtx), AzureHound |
+| Secrets Discovery | TruffleHog |
 | Credentials | John the Ripper, Hashcat, SecLists |
-| OSINT | theHarvester, Recon-ng, SpiderFoot |
+| OSINT | theHarvester, Recon-ng, SpiderFoot, gowitness, EyeWitness |
 | MITM and Capture | bettercap, Responder |
 | Wireless | aircrack-ng suite, Kismet, mdk4, eaphammer, hcxtools |
+
+### BloodHound Community Edition
+
+The toolkit installs SpecterOps' `bloodhound-cli`, which runs BloodHound CE as Docker containers. Docker is off at boot by default on toolkit hosts, so start it first:
+
+```
+sudo systemctl start docker
+bloodhound-cli install
+```
+
+The console listens on `127.0.0.1:8080`, the same port ZAP and Burp use by default, so stop it with `bloodhound-cli down` or move the proxy when running both. Collect with `bloodhound-ce-python`, NetExec, or AzureHound. The Legacy `bloodhound-python` collector and its data are not compatible with CE.
+
+### Retired tools
+
+Covenant, SILENTTRINITY, DeathStar, ADFSpray, spraykatz, dnsmap, scrying, and BloodHound Legacy are no longer installed. If any are present, the package menu and Update Toolsets offer to remove them.
 
 ## Professional Services
 

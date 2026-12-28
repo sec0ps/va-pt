@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # =============================================================================
 # VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
 # =============================================================================
@@ -7,14 +8,13 @@
 # Email: keith@redcellsecurity.org
 # Website: www.redcellsecurity.org
 #
-# Copyright (c) 2025 Keith Pachulski. All rights reserved.
+# Copyright (c) 2026 Keith Pachulski. All rights reserved.
 #
 # License: This software is licensed under the MIT License.
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: This script provides an automated installation and management system
-#          for a vulnerability assessment and penetration testing
+# Purpose: Installer and updater for the portable Raspberry Pi build of the
 #          toolkit. It installs and configures security tools across multiple
 #          categories including exploitation, web testing, network scanning,
 #          mobile security, cloud security, and Active Directory testing.
@@ -197,7 +197,7 @@ def install_base_dependencies():
     run_command("python -m pip install dnspython==1.16.0")
 
     # Install each pipx package separately
-    pipx_packages = ["urh", "scoutsuite", "checkov", "impacket", "dnsrecon"]
+    pipx_packages = ["urh", "scoutsuite", "checkov", "impacket", "dnsrecon", "bloodhound-ce"]
     for package in pipx_packages:
         run_command(f"pipx install {package}")
 
@@ -289,12 +289,8 @@ def install_toolkit_packages():
         ("https://gitlab.com/exploit-database/exploitdb.git", "/vapt/exploits/exploitdb", None),
         ("https://github.com/lgandx/Responder.git", "/vapt/exploits/Responder", None),
         ("https://github.com/beefproject/beef.git", "/vapt/exploits/beef", None),
-        ("https://github.com/xFreed0m/ADFSpray.git", "/vapt/exploits/ADFSpray", ["pip3 install -r requirements.txt"]),
         ("https://github.com/gentilkiwi/mimikatz.git", "/vapt/exploits/mimikatz", None),
-        ("https://github.com/byt3bl33d3r/DeathStar.git", "/vapt/exploits/DeathStar", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/cobbr/Covenant.git", "/vapt/exploits/Covenant", None),
         ("https://github.com/Ne0nd0g/merlin.git", "/vapt/exploits/merlin", ["sed -i 's/go 1.23.0/go 1.23/' go.mod", "sed -i '/^toolchain/d' go.mod", "make"]),
-        ("https://github.com/byt3bl33d3r/SILENTTRINITY.git", "/vapt/exploits/SILENTTRINITY", ["pip3 install -r requirements.txt"]),
         ("https://github.com/assetnote/kiterunner.git", "/vapt/web/kiterunner", ["make build"]),
         ("https://github.com/projectdiscovery/httpx.git", "/vapt/web/httpx", ["go install"]),
         ("https://github.com/ffuf/ffuf.git", "/vapt/web/ffuf", ["go build"]),
@@ -324,7 +320,6 @@ def install_toolkit_packages():
 
     # Active Directory and Windows security tools
     ad_windows_tools = [
-       ("https://github.com/BloodHoundAD/BloodHound.git", "/vapt/ad_windows/BloodHound", None),
        ("https://github.com/mattifestation/PowerSploit.git", "/vapt/ad_windows/PowerSploit", None),
        ("https://github.com/CroweCybersecurity/ps1encode.git", "/vapt/ad_windows/ps1encode", None),
        ("https://github.com/Kevin-Robertson/Invoke-TheHash.git", "/vapt/ad_windows/Invoke-TheHash", None),
@@ -409,10 +404,8 @@ def install_toolkit_packages():
         ("https://github.com/sqlmapproject/sqlmap.git", "/vapt/scanners/sqlmap", None),
         ("https://github.com/nmap/nmap.git", "/vapt/scanners/nmap", ["./configure", "make", "sudo make install"]),
         ("https://github.com/mschwager/fierce.git", "/vapt/scanners/fierce", ["python3 -m pip install -r requirements.txt", "sudo python3 setup.py install"]),
-        ("https://github.com/makefu/dnsmap.git", "/vapt/scanners/dnsmap", ["gcc -o dnsmap dnsmap.c"]),
         ("https://github.com/fwaeytens/dnsenum.git", "/vapt/scanners/dnsenum", None),
         ("https://github.com/nccgroup/cisco-SNMP-enumeration.git", "/vapt/scanners/cisco-SNMP-enumeration", None),
-        ("https://github.com/aas-n/spraykatz.git", "/vapt/scanners/spraykatz", ["pip3 install -r requirements.txt"]),
         ("https://github.com/p0dalirius/pyFindUncommonShares.git", "/vapt/scanners/pyFindUncommonShares", ["pip install -r requirements.txt"]),
         ("https://github.com/CiscoCXSecurity/enum4linux.git", "/vapt/scanners/enum4linux", None)
     ]
@@ -421,7 +414,6 @@ def install_toolkit_packages():
     osint_tools = [
         ("https://github.com/lanmaster53/recon-ng.git", "/vapt/intel/recon-ng", ["pip3 install -r REQUIREMENTS"]),
         ("https://github.com/smicallef/spiderfoot.git", "/vapt/intel/spiderfoot", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/nccgroup/scrying.git", "/vapt/intel/scrying", None),
         ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness", None),
         ("https://github.com/l4rm4nd/LinkedInDumper.git", "/vapt/intel/LinkedInDumper", ["pip install -r requirements.txt"]),
         ("https://github.com/OsmanKandemir/indicator-intelligence.git", "/vapt/intel/indicator-intelligence", ["pip3 install -r requirements.txt", "sudo python3 setup.py install"])
@@ -440,10 +432,10 @@ def update_toolsets():
     print("Updating Exploit Tools")
     exploit_tools = [
         "/vapt/exploits/social-engineer-toolkit", "/vapt/exploits/metasploit-framework",
-        "/vapt/exploits/ADFSpray", "/vapt/exploits/beef", "/vapt/exploits/DeathStar",
+        "/vapt/exploits/beef",
         "/vapt/exploits/mimikatz", "/vapt/exploits/Responder",
-        "/vapt/exploits/exploitdb", "/vapt/exploits/Covenant", "/vapt/exploits/merlin",
-        "/vapt/exploits/SILENTTRINITY", "/vapt/exploits/D3m0n1z3dShell"
+        "/vapt/exploits/exploitdb", "/vapt/exploits/merlin",
+        "/vapt/exploits/D3m0n1z3dShell"
     ]
     for tool in exploit_tools:
         run_command(f"cd {tool} && git pull")
@@ -468,7 +460,7 @@ def update_toolsets():
 
     print("Updating Active Directory & Windows Tools")
     ad_windows_tools = [
-        "/vapt/ad_windows/BloodHound", "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
+        "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
         "/vapt/ad_windows/Invoke-TheHash", "/vapt/ad_windows/PowerShdll",
         "/vapt/ad_windows/Rubeus", "/vapt/ad_windows/ldapdomaindump", "/vapt/ad_windows/evil-winrm-py"
     ]
@@ -514,8 +506,8 @@ def update_toolsets():
     print("Updating Vulnerability Scanners")
     vulnerability_scanners = [
         "/vapt/scanners/sqlmap", "/vapt/scanners/nmap",
-        "/vapt/scanners/fierce", "/vapt/scanners/dnsmap", "/vapt/scanners/dnsenum",
-        "/vapt/scanners/cisco-SNMP-enumeration", "/vapt/scanners/spraykatz",
+        "/vapt/scanners/fierce", "/vapt/scanners/dnsenum",
+        "/vapt/scanners/cisco-SNMP-enumeration",
         "/vapt/scanners/pyFindUncommonShares", "/vapt/scanners/enum4linux"
     ]
     for tool in vulnerability_scanners:
@@ -524,7 +516,7 @@ def update_toolsets():
     print("Updating OSINT/Intel Tools")
     osint_tools = [
         "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot",
-        "/vapt/intel/scrying", "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
+        "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
         "/vapt/intel/indicator-intelligence"
     ]
     for tool in osint_tools:
