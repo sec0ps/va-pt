@@ -57,6 +57,8 @@ import glob
 import json
 import datetime
 import shlex
+import time
+import shutil
 import gzip
 import fnmatch
 import importlib
@@ -75,20 +77,98 @@ RUBY_VERSION = "3.4.13"
 
 FAILED_PACKAGES = []
 
+# Waits before the second, third, and fourth clone attempts.
+CLONE_RETRY_WAITS = (5, 15, 30)
+
+def log_failure(command, result):
+    """Append a failed command, its exit code, and its output to the failure log."""
+    with open(LOG_PATH, 'a') as f:
+        f.write(f"\n{'=' * 70}\n")
+        f.write(f"{datetime.datetime.now().isoformat()}\n")
+        f.write(f"COMMAND: {command}\n")
+        f.write(f"EXIT CODE: {result.returncode}\n")
+        if result.stdout.strip():
+            f.write(f"--- STDOUT ---\n{result.stdout}\n")
+        if result.stderr.strip():
+            f.write(f"--- STDERR ---\n{result.stderr}\n")
+
 def run_command(command):
     result = subprocess.run(command, shell=True, capture_output=True, text=True)
     if result.returncode != 0:
-        with open(LOG_PATH, 'a') as f:
-            f.write(f"\n{'=' * 70}\n")
-            f.write(f"{datetime.datetime.now().isoformat()}\n")
-            f.write(f"COMMAND: {command}\n")
-            f.write(f"EXIT CODE: {result.returncode}\n")
-            if result.stdout.strip():
-                f.write(f"--- STDOUT ---\n{result.stdout}\n")
-            if result.stderr.strip():
-                f.write(f"--- STDERR ---\n{result.stderr}\n")
+        log_failure(command, result)
         return False
     return True
+
+def clone_is_complete(path):
+    """True if `path` is a finished git checkout. A clone cut off mid-download has no
+    resolvable HEAD; one cut off mid-checkout has no index, which git writes last. A tree
+    git merely refuses to read over file ownership is not evidence of a bad clone."""
+    if not os.path.isdir(f"{path}/.git"):
+        return False
+    result = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD^{commit}"],
+                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode != 0:
+        return "ownership" in result.stderr or "unsafe repository" in result.stderr
+    return os.path.exists(f"{path}/.git/index")
+
+def git_clone(url, path, full_history=False):
+    """Clone `url` to `path`, retrying dropped connections. Git cannot resume a clone, so
+    each attempt starts from an empty directory. Shallow by default: the toolkit runs the
+    current code, `git pull` works the same on a shallow clone, and a fraction of the
+    download is a fraction of the exposure to a dropped connection. Records its own
+    failure for the end-of-run summary and returns False if every attempt fails."""
+    depth = "" if full_history else "--depth 1 "
+    # A stalled transfer is aborted after 60s so it can be retried; a missing or private
+    # repo fails outright instead of stopping the run at a username prompt.
+    command = ("GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 "
+               f"clone {depth}{shlex.quote(url)} {shlex.quote(path)}")
+    attempts = len(CLONE_RETRY_WAITS) + 1
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(command, shell=True, capture_output=True, text=True,
+                                env={**os.environ, "LC_ALL": "C"})
+        if result.returncode == 0:
+            return True
+        log_failure(f"{command}  (attempt {attempt} of {attempts})", result)
+        shutil.rmtree(path, ignore_errors=True)
+        if re.search(r"could not read Username|Authentication failed|not found|"
+                     r"Permission denied|No space left", result.stderr):
+            break    # retrying will not change the answer
+        if attempt < attempts:
+            wait = CLONE_RETRY_WAITS[attempt - 1]
+            print(f"  clone of {os.path.basename(path)} failed, retrying in {wait}s "
+                  f"({attempt + 1} of {attempts})...")
+            time.sleep(wait)
+    print(f"  WARNING: clone failed for {path} (see {LOG_PATH})")
+    FAILED_PACKAGES.append(f"git: {os.path.basename(path)}")
+    return False
+
+def ensure_clone(url, path, full_history=False):
+    """Make sure `path` holds a complete clone of `url`. Returns "present" if it already
+    did, "cloned" if it was fetched now, or None on failure. An existing directory that is
+    not a complete checkout is replaced; if it holds any files they are moved aside, never
+    deleted, and moved back if the new clone fails."""
+    aside = None
+    if os.path.lexists(path):
+        if clone_is_complete(path):
+            return "present"
+        print(f"{path} is not a complete git checkout, re-cloning.")
+        if os.path.isdir(path) and not os.path.islink(path) and set(os.listdir(path)) <= {".git"}:
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            aside = f"{path}.incomplete-{datetime.datetime.now():%Y%m%d-%H%M%S}"
+            try:
+                os.rename(path, aside)
+            except OSError as e:
+                print(f"  WARNING: could not move {path} aside ({e}); leaving it as is.")
+                FAILED_PACKAGES.append(f"git: {os.path.basename(path)} (incomplete checkout)")
+                return None
+    if git_clone(url, path, full_history):
+        if aside:
+            print(f"  Previous contents kept in {aside}; delete it if you don't need it.")
+        return "cloned"
+    if aside:
+        os.rename(aside, path)
+    return None
 
 def pip_flags():
     marked = (glob.glob("/usr/lib/python3.*/EXTERNALLY-MANAGED")
@@ -216,15 +296,7 @@ def git_pull_changed(path):
     result = subprocess.run(f"cd {path} && git pull", shell=True,
                             capture_output=True, text=True)
     if result.returncode != 0:
-        with open(LOG_PATH, 'a') as f:
-            f.write(f"\n{'=' * 70}\n")
-            f.write(f"{datetime.datetime.now().isoformat()}\n")
-            f.write(f"COMMAND: cd {path} && git pull\n")
-            f.write(f"EXIT CODE: {result.returncode}\n")
-            if result.stdout.strip():
-                f.write(f"--- STDOUT ---\n{result.stdout}\n")
-            if result.stderr.strip():
-                f.write(f"--- STDERR ---\n{result.stderr}\n")
+        log_failure(f"cd {path} && git pull", result)
         return False
     low = result.stdout.lower()
     # git wording varies by version: "Already up to date." / "up-to-date."
@@ -401,7 +473,7 @@ def check_directory_structure():
     va_pt_path = f"{base_path}/misc/va-pt"
     if not os.path.exists(va_pt_path):
         print("Cloning va-pt repository...")
-        run_command(f"cd {base_path}/misc && git clone https://github.com/sec0ps/va-pt.git")
+        git_clone("https://github.com/sec0ps/va-pt.git", va_pt_path, full_history=True)
 
     print("Directory structure is ready.")
 
@@ -449,12 +521,9 @@ def cleanup_old_directories():
         print("Old Responder directory removed. Replaced by Responder-NG.")
 
 def check_and_install(repo_url, install_dir, setup_commands=None):
-    if os.path.exists(install_dir):
-        return
-
-    print(f"Installing {os.path.basename(install_dir)}")
-    if not run_command(f"git clone {repo_url} {install_dir}"):
-        print(f"  WARNING: clone failed for {install_dir} (see {LOG_PATH})")
+    if not os.path.exists(install_dir):
+        print(f"Installing {os.path.basename(install_dir)}")
+    if ensure_clone(repo_url, install_dir) != "cloned":
         return
 
     if setup_commands:
@@ -553,14 +622,14 @@ def install_ruby():
     # rbenv itself
     if not os.path.exists(rbenv_bin):
         print("Installing rbenv...")
-        run_command(f"git clone https://github.com/rbenv/rbenv.git {rbenv_root}")
+        git_clone("https://github.com/rbenv/rbenv.git", rbenv_root)
         for line in ['export PATH="$HOME/.rbenv/bin:$PATH"', 'eval "$(rbenv init - bash)"']:
             run_command(f"grep -qxF '{line}' ~/.bashrc || echo '{line}' >> ~/.bashrc")
 
     # ruby-build plugin: clone if missing, always update definitions
     if not os.path.exists(ruby_build_dir):
         print("Installing ruby-build plugin...")
-        run_command(f"git clone https://github.com/rbenv/ruby-build.git {ruby_build_dir}")
+        git_clone("https://github.com/rbenv/ruby-build.git", ruby_build_dir)
     else:
         print("Updating ruby-build definitions...")
         run_command(f"cd {ruby_build_dir} && git pull")
@@ -1147,7 +1216,7 @@ def install_base_dependencies():
     if not os.path.isfile("/usr/local/bin/cpanm"):
         print("CPANminus not found. Installing CPANminus...")
         run_command("mkdir -p /vapt/temp")
-        run_command("cd /vapt/temp && git clone https://github.com/miyagawa/cpanminus.git")
+        git_clone("https://github.com/miyagawa/cpanminus.git", "/vapt/temp/cpanminus")
         run_command("cd /vapt/temp/cpanminus/App-cpanminus && perl Makefile.PL")
         run_command("cd /vapt/temp/cpanminus/App-cpanminus && make")
         run_command("cd /vapt/temp/cpanminus/App-cpanminus && sudo make install")
@@ -1235,10 +1304,8 @@ def build_metasploit():
     RUBY_VERSION bump repairs the pin and the bundle instead of leaving them stale."""
     if not os.path.exists(MSF_DIR):
         print("Installing Metasploit Framework")
-        if not run_command(f"git clone https://github.com/rapid7/metasploit-framework.git {MSF_DIR}"):
-            print(f"  WARNING: clone failed for {MSF_DIR} (see {LOG_PATH})")
-            FAILED_PACKAGES.append("git: metasploit-framework")
-            return
+    if not ensure_clone("https://github.com/rapid7/metasploit-framework.git", MSF_DIR):
+        return
     _sync_metasploit_ruby()
 
 def update_metasploit():
@@ -1259,10 +1326,10 @@ def update_metasploit():
 def build_johntheripper():
     """JohnTheRipper (source build)."""
     jtr_dir = "/vapt/passwords/JohnTheRipper"
-    if os.path.exists(jtr_dir):
+    if not os.path.exists(jtr_dir):
+        print("Installing JohnTheRipper")
+    if ensure_clone("https://github.com/magnumripper/JohnTheRipper.git", jtr_dir) != "cloned":
         return
-    print("Installing JohnTheRipper")
-    run_command("cd /vapt/passwords && git clone https://github.com/magnumripper/JohnTheRipper.git")
     run_command("cd /vapt/passwords/JohnTheRipper/src && ./configure")
     run_command("cd /vapt/passwords/JohnTheRipper/src && make -s clean && make -sj4")
     run_command("cd /vapt/passwords/JohnTheRipper/src && make install")
