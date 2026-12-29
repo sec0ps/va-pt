@@ -175,6 +175,53 @@ def install_wordlist_files():
     else:
         print("Weakpass dictionary already installed, skipping.")
 
+# Keep in step with RUBY_VERSION in vapt-installer.py. Metasploit's own .ruby-version names
+# the Ruby it runs under.
+RUBY_VERSION = "3.4.13"
+MSF_DIR = "/vapt/exploits/metasploit-framework"
+
+def ensure_ruby():
+    """Build RUBY_VERSION under rbenv and make it the default. Returns True once it is
+    active, False if a terminal restart is needed first or the build failed."""
+    def active():
+        # From home, so a .ruby-version in the current directory cannot skew the answer.
+        out = subprocess.run("ruby -v", shell=True, capture_output=True, text=True,
+                             cwd=os.path.expanduser("~")).stdout
+        return out.startswith(f"ruby {RUBY_VERSION}")
+
+    if active():
+        print(f"Ruby {RUBY_VERSION} already installed and active, skipping.")
+        return True
+
+    if subprocess.run("which rbenv", shell=True, capture_output=True).returncode != 0:
+        print("Installing rbenv...")
+        run_command("curl -fsSL https://github.com/rbenv/rbenv-installer/raw/HEAD/bin/rbenv-installer | bash")
+        run_command('grep -q "rbenv init" ~/.bashrc || echo \'export PATH="$HOME/.rbenv/bin:$PATH"\' >> ~/.bashrc')
+        run_command('grep -q "rbenv init" ~/.bashrc || echo \'eval "$(rbenv init - bash)"\' >> ~/.bashrc')
+        print("rbenv installed. Please restart your terminal and run the script again.")
+        return False
+
+    # An existing ruby-build only knows the releases that were out when it was cloned.
+    run_command('d="$(rbenv root)/plugins/ruby-build"; if [ -d "$d/.git" ]; then git -C "$d" pull; fi')
+    print(f"Installing Ruby {RUBY_VERSION} (compiles from source, slow on a Pi)...")
+    run_command(f"rbenv install -s {RUBY_VERSION}")  # -s flag skips if already installed
+    run_command(f"rbenv global {RUBY_VERSION}")
+    run_command("rbenv rehash")
+
+    root = subprocess.run("rbenv root", shell=True, capture_output=True, text=True).stdout.strip()
+    os.environ["PATH"] = f"{root}/shims:{os.environ['PATH']}"
+    if active():
+        print(f"Ruby {RUBY_VERSION} installed. Restart terminal or run: source ~/.bashrc")
+        return True
+    print(f"\033[91mRuby {RUBY_VERSION} is not active; see the rbenv output above.\033[0m")
+    return False
+
+def sync_metasploit_gems():
+    """Install Metasploit's gems for the current Ruby. Needed after a Ruby change and after
+    a pull that moves Gemfile.lock; bundle check makes it a no-op otherwise."""
+    if os.path.exists(MSF_DIR) and ensure_ruby():
+        run_command(f"cd {MSF_DIR} && (bundle check >/dev/null 2>&1 || bundle install)")
+
 def install_base_dependencies():
     print("Installing base toolkit dependencies...")
     run_command("sudo apt update && sudo apt upgrade -y")
@@ -226,25 +273,9 @@ def install_base_dependencies():
     run_command("pipx install git+https://github.com/Pennyw0rth/NetExec")
 
     print("Checking Ruby version...")
-
-    # Check if Ruby 3.3.9 is already installed and active
-    ruby_check = subprocess.run("ruby -v", shell=True, capture_output=True, text=True)
-    if ruby_check.returncode == 0 and "3.3.9" in ruby_check.stdout:
-        print("Ruby 3.3.9 already installed and active, skipping.")
-    else:
-        if subprocess.run("which rbenv", shell=True, capture_output=True).returncode != 0:
-            print("Installing rbenv...")
-            run_command("curl -fsSL https://github.com/rbenv/rbenv-installer/raw/HEAD/bin/rbenv-installer | bash")
-            run_command('grep -q "rbenv init" ~/.bashrc || echo \'export PATH="$HOME/.rbenv/bin:$PATH"\' >> ~/.bashrc')
-            run_command('grep -q "rbenv init" ~/.bashrc || echo \'eval "$(rbenv init - bash)"\' >> ~/.bashrc')
-            print("rbenv installed. Please restart your terminal and run the script again.")
-            return
-
-        print("Installing Ruby 3.3.9...")
-        run_command("rbenv install -s 3.3.9")  # -s flag skips if already installed
-        run_command("rbenv global 3.3.9")
-        run_command("rbenv rehash")
-        print("Ruby 3.3.9 installed. Restart terminal or run: source ~/.bashrc")
+    if not ensure_ruby() and subprocess.run("which rbenv", shell=True,
+                                            capture_output=True).returncode != 0:
+        return    # rbenv was only just installed; the terminal has to be restarted
 
     # Check if CPANminus is installed
     if not os.path.isfile("/usr/local/bin/cpanm"):
@@ -284,7 +315,7 @@ def install_toolkit_packages():
 
     # Define installations for exploitation tools
     exploitation_tools = [
-        ("https://github.com/rapid7/metasploit-framework.git", "/vapt/exploits/metasploit-framework", ["bundle install"]),
+        ("https://github.com/rapid7/metasploit-framework.git", MSF_DIR, None),
         ("https://github.com/trustedsec/social-engineer-toolkit.git", "/vapt/exploits/social-engineer-toolkit", ["pip3 install -r requirements.txt"]),
         ("https://gitlab.com/exploit-database/exploitdb.git", "/vapt/exploits/exploitdb", None),
         ("https://github.com/lgandx/Responder.git", "/vapt/exploits/Responder", None),
@@ -424,6 +455,7 @@ def install_toolkit_packages():
                 mobile_tools + network_tools + password_tools + fuzzer_tools +
                 audit_tools + vulnerability_scanners + osint_tools + wireless_tools):
         check_and_install(*tool)
+    sync_metasploit_gems()
 
     print("Toolkit packages installation complete.")
 
@@ -439,6 +471,7 @@ def update_toolsets():
     ]
     for tool in exploit_tools:
         run_command(f"cd {tool} && git pull")
+    sync_metasploit_gems()
 
     print("Updating Web Tools")
     web_tools = [
