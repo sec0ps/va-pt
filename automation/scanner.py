@@ -141,6 +141,7 @@ class DiscoveryResult:
     hostname: str = ""
     up: bool = False                    # has at least one open port
     services: list = field(default_factory=list)
+    timed_out: bool = False             # nmap gave up on it, so not up means unknown
 
 
 def _kill_proc_tree(proc):
@@ -245,23 +246,23 @@ class Scanner:
             services = _parse_open_services(host)
             results[ip] = DiscoveryResult(
                 ip=ip, hostname=_host_name(host), up=bool(services),
-                services=services)
+                services=services, timed_out=_timed_out(host))
         return results
 
     # -- vulners (per host) --
 
     def _discover_open_ports(self, ip, timeout):
         """Fast TCP connect sweep of all 65535 ports. No -sV, -O, or scripts, so it
-        stays well under the wall even on a host with many services. Returns the
-        open port numbers; if nmap times out, the ports found before the cutoff are
-        still returned from the partial XML."""
+        stays well under the wall even on a host with many services. Returns (open
+        port numbers, timed out). nmap reports no ports at all for a host it timed
+        out, so an empty list then means unknown rather than closed."""
         args = ["-sT", "-Pn", "-n", self.cfg.timing, "-p-"]
         args += list(self.cfg.extra_args)
         args += [ip]
         root = self._run_nmap(args, timeout)
         host = root.find("host")
         if host is None:
-            return []
+            return [], False
         found = []
         for port in host.findall("./ports/port"):
             st = port.find("state")
@@ -271,25 +272,31 @@ class Scanner:
                 found.append(int(port.get("portid")))
             except (TypeError, ValueError):
                 continue
-        return found
+        return found, _timed_out(host)
 
-    def vulners_scan(self, ip, ports=None):
+    def vulners_scan(self, ip, ports=None, known=None):
         """Version detection plus vulners, in two stages when sweeping all ports.
         A single -sT -sV -O --script vulners pass over -p- times out on hosts with
         many services (nmap marks the host timedout and emits no port data), so with
         full_ports set this first runs a fast TCP connect sweep to find the open
         ports, then runs the heavy -sV/-O/vulners pass only against those. When explicit
-        ports are given, it scans just those in one pass. Returns (hostname,
-        os_family, [Service]) with CVEs attached. os_family prefers nmap -O stack
+        ports are given, it scans just those in one pass. known is the ports bulk
+        discovery already found open; they are always scanned, so a sweep that times
+        out cannot lose them. Returns (hostname, os_family, [Service], gap) with CVEs
+        attached; gap says what a time limit cut short, "" when nothing. os_family prefers nmap -O stack
         fingerprinting (gated by an accuracy floor and kept distinct for BSD
         variants) and falls back to -sV ostype/CPE hints, or "" when nothing
         identifies it."""
+        gap = ""
         if self.cfg.full_ports and not ports:
-            ports = self._discover_open_ports(ip, self.cfg.port_scan_timeout)
-            if not ports:
-                return "", "", []
-        elif not ports:
-            return "", "", []
+            ports, cut = self._discover_open_ports(ip, self.cfg.port_scan_timeout)
+            if cut:
+                gap = "full port sweep hit its time limit"
+                logger.warning("%s on %s; testing the %d port(s) already known",
+                               gap, ip, len(known or []))
+            ports = sorted(set(ports) | set(known or []))
+        if not ports:
+            return "", "", [], gap
         port_args = ["-p", ",".join(str(p) for p in ports)]
         timeout = self.cfg.vulners_timeout
         # vulners runs unfiltered (mincvss=0) so the service carries every CVE that
@@ -317,10 +324,14 @@ class Scanner:
         root = self._run_nmap(args, timeout, save_to=save_to)
         host = root.find("host")
         if host is None:
-            return "", "", []
+            return "", "", [], gap
+        if _timed_out(host):
+            gap = "; ".join(x for x in (
+                gap, "service identification hit its time limit") if x)
+            logger.warning("service identification hit its time limit on %s", ip)
         services = _parse_open_services(host, with_vulners=True,
                                         mincvss=self.cfg.mincvss)
-        return _host_name(host), _resolve_os_family(host), services
+        return _host_name(host), _resolve_os_family(host), services, gap
 
     # -- nse discovery (analyze phase) --
 
@@ -460,7 +471,8 @@ class Scanner:
                 seen.add(key)
                 creds.append(Credential(
                     service=service.name or "", port=service.port,
-                    username=user, password=pw, module=sid))
+                    username=user, password=pw, module=sid,
+                    suspect=_suspect_cred(service.port, user, pw)))
         if creds:
             logger.info("nse brute %s:%s -> %d credential(s)", ip,
                         service.port, len(creds))
@@ -624,6 +636,23 @@ class Scanner:
 
 
 # --- parsing helpers (operate on ElementTree elements) ---------------------
+
+def _timed_out(host):
+    """True when nmap gave up on this host at --host-timeout."""
+    return host.get("timedout") == "true"
+
+
+# rexec, rlogin and rsh. nmap's brute scripts misread a refusal from these as a
+# success, for example when the target cannot resolve the scanner's address.
+_RSERVICE_PORTS = frozenset({512, 513, 514})
+
+
+def _suspect_cred(port, user, password):
+    """True for a guess in a class NSE brute scripts often report wrongly: a
+    password equal to the username, or any r-service login."""
+    return (port in _RSERVICE_PORTS
+            or bool(user) and user.lower() == (password or "").lower())
+
 
 def _host_addr(host):
     v4 = v6 = None
