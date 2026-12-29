@@ -14,7 +14,8 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Admin users page. Lists console users with workspace assignment, role, and active toggle, plus the create-user form.
+Purpose: Users admin page. Create users, enable or disable them, and assign
+         operator workspaces.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,52 +31,46 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/users.html
 -#}
 {% extends "base.html" %}
+{% block title %}Users{% endblock %}
 {% block content %}
-<h1>users</h1>
+<div class="page-head">
+  <div><h1>Users</h1><div class="sub">Operators see only the workspaces assigned to them. Admins see everything.</div></div>
+</div>
 <table>
-<thead><tr><th>username</th><th>role</th><th>active</th><th>workspaces</th><th></th></tr></thead>
+<thead><tr><th>User</th><th>Role</th><th>State</th><th>Workspaces</th><th></th></tr></thead>
 <tbody>
 {% for u in users %}
 <tr>
 <td>{{ u.username }}</td>
-<td>{{ u.role }}</td>
-<td>{{ 'yes' if u.active else 'no' }}</td>
+<td><span class="tag">{{ u.role }}</span></td>
+<td><span class="tag {{ 'on' if u.active else 'off' }}">{{ 'active' if u.active else 'disabled' }}</span></td>
 <td>
-{% if u.role == 'admin' %}
-<span class="hint">all (admin)</span>
+{% if u.role == 'admin' %}<span class="hint">all</span>
 {% else %}
-<form method="post" action="{{ url_for('ui.assign_workspaces', uid=u.id) }}" class="inline" autocomplete="off">
-<select name="workspaces" multiple size="3">
-{% for w in workspaces %}
-<option value="{{ w.id }}" {% if w.id in membership[u.id] %}selected{% endif %}>{{ w.name }}</option>
-{% endfor %}
+<form method="post" action="{{ url_for('ui.assign_workspaces', uid=u.id) }}" class="row" autocomplete="off">
+<select name="workspaces" multiple size="3" style="min-width:180px">
+{% for w in workspaces %}<option value="{{ w.id }}" {{ 'selected' if w.id in membership[u.id] }}>{{ w.name }}</option>{% endfor %}
 </select>
-<button>save</button>
+<button class="btn-sm">Save</button>
 </form>
 {% endif %}
 </td>
-<td>
-<form method="post" action="{{ url_for('ui.toggle_user', uid=u.id) }}" class="inline" autocomplete="off"><button>toggle active</button></form>
-</td>
+<td class="actions-cell"><form method="post" action="{{ url_for('ui.toggle_user', uid=u.id) }}" class="inline"><button class="btn-sm {{ 'danger' if u.active }}">{{ 'Disable' if u.active else 'Enable' }}</button></form></td>
 </tr>
 {% endfor %}
 </tbody>
 </table>
-
-<div class="card">
-<h2>new user</h2>
+<div class="card" style="margin-top:18px;max-width:640px">
+<h3>Add a user</h3>
 <form method="post" action="{{ url_for('ui.create_user') }}" autocomplete="off">
-<label>username<input name="username" autocomplete="off"></label>
-<label>password<input name="password" type="password" autocomplete="off"></label>
-<label>role
-<select name="role">
-<option value="operator">operator</option>
-<option value="admin">admin</option>
-</select></label>
-<button type="submit">create</button>
+<div class="field-grid">
+<label>Username<input name="username" autocomplete="off"></label>
+<label>Password<input name="password" type="password" autocomplete="new-password"></label>
+<label>Role<select name="role"><option value="operator">operator</option><option value="admin">admin</option></select></label>
+</div>
+<div class="form-foot"><button type="submit">Add user</button></div>
 </form>
 </div>
 {% endblock %}

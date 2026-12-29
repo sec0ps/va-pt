@@ -715,6 +715,10 @@ class Orchestrator:
                         found += 1
                         if on_live is not None:
                             on_live(ip)
+                    elif dr is not None and dr.timed_out:
+                        self.run.set_incomplete(
+                            ip, "discovery hit the per-host time limit")
+                        self.run.transition(ip, HostState.INCOMPLETE)
                     else:
                         self.run.transition(ip, HostState.DOWN)
                 swept += len(chunk)
@@ -958,18 +962,20 @@ class Orchestrator:
             raise NmapError(f"{ip} is unreachable; scan skipped")
         self.run.transition(ip, HostState.SCANNING)
         self.run.set_host_op(ip, f"nmap version/vulners scan of {ip}")
-        if self.scanner.cfg.full_ports:
-            # Single pass: SYN-sweep every port, version-detect and vulners the
-            # ones found open. Discovery already confirmed the host is up.
-            hostname, os_family, services = self.scanner.vulners_scan(ip)
-        else:
-            ports = self._discovered_ports.get(ip) or self._ports_from_state(ip)
-            hostname, os_family, services = self.scanner.vulners_scan(ip, ports)
+        known = self._discovered_ports.get(ip) or self._ports_from_state(ip)
+        # Full ports: connect-sweep every port, then version-detect and vulners the
+        # open ones plus those discovery already found. Otherwise just the latter.
+        hostname, os_family, services, gap = self.scanner.vulners_scan(
+            ip, None if self.scanner.cfg.full_ports else known, known=known)
         if hostname:
             self.run.set_hostname(ip, hostname)
         if os_family:
             self.run.set_fingerprint(ip, os_match=os_family)
-        self.run.set_services(ip, services)
+        if gap:
+            self.run.set_incomplete(ip, gap)
+        # a pass that was cut off with nothing keeps what discovery found
+        if services or not gap:
+            self.run.set_services(ip, services)
         self.run.transition(ip, HostState.ANALYZED)
 
     def _do_analyze(self, ip):
@@ -1242,10 +1248,11 @@ class Orchestrator:
                         break  # cannot match this target; no credential helps
 
     def _reconcile_after_brute(self):
-        """Upgrade any CLEAN host the brute phase gave a credential to COMPROMISED,
-        so a host proven only by a late-found login is not left labelled clean."""
+        """Upgrade any CLEAN or INCOMPLETE host the brute phase gave a credential to
+        COMPROMISED, so a host proven only by a late-found login keeps that result."""
         for host in self.run.snapshot_hosts():
-            if host.state == HostState.CLEAN and host.is_compromised:
+            if (host.state in (HostState.CLEAN, HostState.INCOMPLETE)
+                    and host.is_compromised):
                 try:
                     self.run.transition(host.ip, HostState.COMPROMISED)
                 except Exception:
@@ -1356,6 +1363,8 @@ class Orchestrator:
                     pair = f"{cred.username}:{cred.password or '(blank)'}"
                     for s in sessions:
                         self._add_session(ip, s)
+                    if sessions or proof:
+                        self.run.verify_credential(ip, cred)
                     if sessions:
                         self.run.record_activity(
                             "brute", f"{ip}:{port} {service} session opened from "
@@ -1919,6 +1928,10 @@ def _parse_args(argv):
     ssl.add_argument("--no-msf-ssl", dest="msf_ssl", action="store_false")
     p.add_argument("--msfrpcd-path", default="msfrpcd",
                    help="path to msfrpcd binary for autostart")
+    p.add_argument("--msf-config-dir", default="",
+                   help="private Metasploit config directory for an autostarted "
+                        "msfrpcd, with its database off, so loot and credentials "
+                        "stay out of ~/.msf4 (default: ~/.msf4)")
     p.add_argument("--no-msf-autostart", action="store_true",
                    help="do not start msfrpcd; require an already-running daemon")
     p.add_argument("--keep-msfrpcd", action="store_true",
@@ -2100,7 +2113,7 @@ def main(argv=None):
                        ssl=mcfg.ssl, username=mcfg.username,
                        msfrpcd_path=msfrpcd_path,
                        autostart=not args.no_msf_autostart, run_as=run_as,
-                       bind_host=bind_host)
+                       bind_host=bind_host, config_dir=args.msf_config_dir)
 
     try:
         warnings = preflight(args.nmap_path, msf_client, msfd)

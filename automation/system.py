@@ -103,7 +103,8 @@ def preflight(nmap_path, msf_client, msfd):
         raise PreflightError(f"msfrpcd unreachable: {e}")
 
     try:
-        if not msf_client.db_ready():
+        # a private config directory runs without the database on purpose
+        if not msfd.config_dir and not msf_client.db_ready():
             warnings.append(
                 "msfdb not connected: module search will be slow "
                 "(run 'msfdb init' and restart msfrpcd)")
@@ -275,7 +276,7 @@ class MsfdManager:
 
     def __init__(self, host, port, password, ssl=True, username="msf",
                  msfrpcd_path="msfrpcd", autostart=True, boot_timeout=60,
-                 run_as=None, bind_host=None):
+                 run_as=None, bind_host=None, config_dir=""):
         self.host = host
         # Address msfrpcd binds its listener to (-a). Defaults to the connect host,
         # preserving the old single-address behavior. Set it separately (e.g. from
@@ -290,6 +291,9 @@ class MsfdManager:
         self.autostart = autostart
         self.boot_timeout = boot_timeout
         self.run_as = run_as            # pwd struct to drop to, or None
+        # When set, the daemon keeps its loot and logs here instead of ~/.msf4 and
+        # runs without its database, so the caller can destroy both after the run.
+        self.config_dir = os.path.abspath(config_dir) if config_dir else ""
         self._lock = threading.Lock()
         self._proc = None
         self._logfile = None
@@ -393,6 +397,8 @@ class MsfdManager:
                "-U", self.username, "-P", self.password]
         if not self.ssl:
             cmd.append("-S")            # msfrpcd: -S disables SSL (on by default)
+        if self.config_dir:
+            cmd.append("-n")            # no database
         # Source checkouts boot through Bundler, which resolves the framework
         # Gemfile relative to the working directory, so launch from the binary's
         # directory (Bundler then walks up to the Gemfile).
@@ -426,6 +432,12 @@ class MsfdManager:
                     kwargs["env"] = _child_env(name, home)
                     logger.info("starting msfrpcd as %s (uid %d), HOME=%s",
                                 name, uid, home)
+                if self.config_dir:
+                    os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
+                    if drop is not None:
+                        os.chown(self.config_dir, drop[0], drop[1])
+                    kwargs["env"] = dict(kwargs.get("env") or os.environ,
+                                         MSF_CFGROOT_CONFIG=self.config_dir)
                 self._proc = subprocess.Popen(cmd, **kwargs)
             finally:
                 logf.close()            # child keeps its own dup of the fd

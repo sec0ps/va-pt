@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # =============================================================================
 # VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
 # =============================================================================
@@ -7,14 +8,13 @@
 # Email: keith@redcellsecurity.org
 # Website: www.redcellsecurity.org
 #
-# Copyright (c) 2025 Keith Pachulski. All rights reserved.
+# Copyright (c) 2026 Keith Pachulski. All rights reserved.
 #
 # License: This software is licensed under the MIT License.
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: This script provides an automated installation and management system
-#          for a vulnerability assessment and penetration testing
+# Purpose: Installer and updater for the portable Raspberry Pi build of the
 #          toolkit. It installs and configures security tools across multiple
 #          categories including exploitation, web testing, network scanning,
 #          mobile security, cloud security, and Active Directory testing.
@@ -175,6 +175,53 @@ def install_wordlist_files():
     else:
         print("Weakpass dictionary already installed, skipping.")
 
+# Keep in step with RUBY_VERSION in vapt-installer.py. Metasploit's own .ruby-version names
+# the Ruby it runs under.
+RUBY_VERSION = "3.4.13"
+MSF_DIR = "/vapt/exploits/metasploit-framework"
+
+def ensure_ruby():
+    """Build RUBY_VERSION under rbenv and make it the default. Returns True once it is
+    active, False if a terminal restart is needed first or the build failed."""
+    def active():
+        # From home, so a .ruby-version in the current directory cannot skew the answer.
+        out = subprocess.run("ruby -v", shell=True, capture_output=True, text=True,
+                             cwd=os.path.expanduser("~")).stdout
+        return out.startswith(f"ruby {RUBY_VERSION}")
+
+    if active():
+        print(f"Ruby {RUBY_VERSION} already installed and active, skipping.")
+        return True
+
+    if subprocess.run("which rbenv", shell=True, capture_output=True).returncode != 0:
+        print("Installing rbenv...")
+        run_command("curl -fsSL https://github.com/rbenv/rbenv-installer/raw/HEAD/bin/rbenv-installer | bash")
+        run_command('grep -q "rbenv init" ~/.bashrc || echo \'export PATH="$HOME/.rbenv/bin:$PATH"\' >> ~/.bashrc')
+        run_command('grep -q "rbenv init" ~/.bashrc || echo \'eval "$(rbenv init - bash)"\' >> ~/.bashrc')
+        print("rbenv installed. Please restart your terminal and run the script again.")
+        return False
+
+    # An existing ruby-build only knows the releases that were out when it was cloned.
+    run_command('d="$(rbenv root)/plugins/ruby-build"; if [ -d "$d/.git" ]; then git -C "$d" pull; fi')
+    print(f"Installing Ruby {RUBY_VERSION} (compiles from source, slow on a Pi)...")
+    run_command(f"rbenv install -s {RUBY_VERSION}")  # -s flag skips if already installed
+    run_command(f"rbenv global {RUBY_VERSION}")
+    run_command("rbenv rehash")
+
+    root = subprocess.run("rbenv root", shell=True, capture_output=True, text=True).stdout.strip()
+    os.environ["PATH"] = f"{root}/shims:{os.environ['PATH']}"
+    if active():
+        print(f"Ruby {RUBY_VERSION} installed. Restart terminal or run: source ~/.bashrc")
+        return True
+    print(f"\033[91mRuby {RUBY_VERSION} is not active; see the rbenv output above.\033[0m")
+    return False
+
+def sync_metasploit_gems():
+    """Install Metasploit's gems for the current Ruby. Needed after a Ruby change and after
+    a pull that moves Gemfile.lock; bundle check makes it a no-op otherwise."""
+    if os.path.exists(MSF_DIR) and ensure_ruby():
+        run_command(f"cd {MSF_DIR} && (bundle check >/dev/null 2>&1 || bundle install)")
+
 def install_base_dependencies():
     print("Installing base toolkit dependencies...")
     run_command("sudo apt update && sudo apt upgrade -y")
@@ -197,7 +244,7 @@ def install_base_dependencies():
     run_command("python -m pip install dnspython==1.16.0")
 
     # Install each pipx package separately
-    pipx_packages = ["urh", "scoutsuite", "checkov", "impacket", "dnsrecon"]
+    pipx_packages = ["urh", "scoutsuite", "checkov", "impacket", "dnsrecon", "bloodhound-ce"]
     for package in pipx_packages:
         run_command(f"pipx install {package}")
 
@@ -226,25 +273,9 @@ def install_base_dependencies():
     run_command("pipx install git+https://github.com/Pennyw0rth/NetExec")
 
     print("Checking Ruby version...")
-
-    # Check if Ruby 3.3.9 is already installed and active
-    ruby_check = subprocess.run("ruby -v", shell=True, capture_output=True, text=True)
-    if ruby_check.returncode == 0 and "3.3.9" in ruby_check.stdout:
-        print("Ruby 3.3.9 already installed and active, skipping.")
-    else:
-        if subprocess.run("which rbenv", shell=True, capture_output=True).returncode != 0:
-            print("Installing rbenv...")
-            run_command("curl -fsSL https://github.com/rbenv/rbenv-installer/raw/HEAD/bin/rbenv-installer | bash")
-            run_command('grep -q "rbenv init" ~/.bashrc || echo \'export PATH="$HOME/.rbenv/bin:$PATH"\' >> ~/.bashrc')
-            run_command('grep -q "rbenv init" ~/.bashrc || echo \'eval "$(rbenv init - bash)"\' >> ~/.bashrc')
-            print("rbenv installed. Please restart your terminal and run the script again.")
-            return
-
-        print("Installing Ruby 3.3.9...")
-        run_command("rbenv install -s 3.3.9")  # -s flag skips if already installed
-        run_command("rbenv global 3.3.9")
-        run_command("rbenv rehash")
-        print("Ruby 3.3.9 installed. Restart terminal or run: source ~/.bashrc")
+    if not ensure_ruby() and subprocess.run("which rbenv", shell=True,
+                                            capture_output=True).returncode != 0:
+        return    # rbenv was only just installed; the terminal has to be restarted
 
     # Check if CPANminus is installed
     if not os.path.isfile("/usr/local/bin/cpanm"):
@@ -284,17 +315,13 @@ def install_toolkit_packages():
 
     # Define installations for exploitation tools
     exploitation_tools = [
-        ("https://github.com/rapid7/metasploit-framework.git", "/vapt/exploits/metasploit-framework", ["bundle install"]),
+        ("https://github.com/rapid7/metasploit-framework.git", MSF_DIR, None),
         ("https://github.com/trustedsec/social-engineer-toolkit.git", "/vapt/exploits/social-engineer-toolkit", ["pip3 install -r requirements.txt"]),
         ("https://gitlab.com/exploit-database/exploitdb.git", "/vapt/exploits/exploitdb", None),
         ("https://github.com/lgandx/Responder.git", "/vapt/exploits/Responder", None),
         ("https://github.com/beefproject/beef.git", "/vapt/exploits/beef", None),
-        ("https://github.com/xFreed0m/ADFSpray.git", "/vapt/exploits/ADFSpray", ["pip3 install -r requirements.txt"]),
         ("https://github.com/gentilkiwi/mimikatz.git", "/vapt/exploits/mimikatz", None),
-        ("https://github.com/byt3bl33d3r/DeathStar.git", "/vapt/exploits/DeathStar", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/cobbr/Covenant.git", "/vapt/exploits/Covenant", None),
         ("https://github.com/Ne0nd0g/merlin.git", "/vapt/exploits/merlin", ["sed -i 's/go 1.23.0/go 1.23/' go.mod", "sed -i '/^toolchain/d' go.mod", "make"]),
-        ("https://github.com/byt3bl33d3r/SILENTTRINITY.git", "/vapt/exploits/SILENTTRINITY", ["pip3 install -r requirements.txt"]),
         ("https://github.com/assetnote/kiterunner.git", "/vapt/web/kiterunner", ["make build"]),
         ("https://github.com/projectdiscovery/httpx.git", "/vapt/web/httpx", ["go install"]),
         ("https://github.com/ffuf/ffuf.git", "/vapt/web/ffuf", ["go build"]),
@@ -324,7 +351,6 @@ def install_toolkit_packages():
 
     # Active Directory and Windows security tools
     ad_windows_tools = [
-       ("https://github.com/BloodHoundAD/BloodHound.git", "/vapt/ad_windows/BloodHound", None),
        ("https://github.com/mattifestation/PowerSploit.git", "/vapt/ad_windows/PowerSploit", None),
        ("https://github.com/CroweCybersecurity/ps1encode.git", "/vapt/ad_windows/ps1encode", None),
        ("https://github.com/Kevin-Robertson/Invoke-TheHash.git", "/vapt/ad_windows/Invoke-TheHash", None),
@@ -409,10 +435,8 @@ def install_toolkit_packages():
         ("https://github.com/sqlmapproject/sqlmap.git", "/vapt/scanners/sqlmap", None),
         ("https://github.com/nmap/nmap.git", "/vapt/scanners/nmap", ["./configure", "make", "sudo make install"]),
         ("https://github.com/mschwager/fierce.git", "/vapt/scanners/fierce", ["python3 -m pip install -r requirements.txt", "sudo python3 setup.py install"]),
-        ("https://github.com/makefu/dnsmap.git", "/vapt/scanners/dnsmap", ["gcc -o dnsmap dnsmap.c"]),
         ("https://github.com/fwaeytens/dnsenum.git", "/vapt/scanners/dnsenum", None),
         ("https://github.com/nccgroup/cisco-SNMP-enumeration.git", "/vapt/scanners/cisco-SNMP-enumeration", None),
-        ("https://github.com/aas-n/spraykatz.git", "/vapt/scanners/spraykatz", ["pip3 install -r requirements.txt"]),
         ("https://github.com/p0dalirius/pyFindUncommonShares.git", "/vapt/scanners/pyFindUncommonShares", ["pip install -r requirements.txt"]),
         ("https://github.com/CiscoCXSecurity/enum4linux.git", "/vapt/scanners/enum4linux", None)
     ]
@@ -421,8 +445,6 @@ def install_toolkit_packages():
     osint_tools = [
         ("https://github.com/lanmaster53/recon-ng.git", "/vapt/intel/recon-ng", ["pip3 install -r REQUIREMENTS"]),
         ("https://github.com/smicallef/spiderfoot.git", "/vapt/intel/spiderfoot", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/laramies/theHarvester.git", "/vapt/intel/theHarvester", ["pip3 install -r requirements.txt"]),
-        ("https://github.com/nccgroup/scrying.git", "/vapt/intel/scrying", None),
         ("https://github.com/FortyNorthSecurity/EyeWitness.git", "/vapt/intel/EyeWitness", None),
         ("https://github.com/l4rm4nd/LinkedInDumper.git", "/vapt/intel/LinkedInDumper", ["pip install -r requirements.txt"]),
         ("https://github.com/OsmanKandemir/indicator-intelligence.git", "/vapt/intel/indicator-intelligence", ["pip3 install -r requirements.txt", "sudo python3 setup.py install"])
@@ -433,6 +455,7 @@ def install_toolkit_packages():
                 mobile_tools + network_tools + password_tools + fuzzer_tools +
                 audit_tools + vulnerability_scanners + osint_tools + wireless_tools):
         check_and_install(*tool)
+    sync_metasploit_gems()
 
     print("Toolkit packages installation complete.")
 
@@ -441,13 +464,14 @@ def update_toolsets():
     print("Updating Exploit Tools")
     exploit_tools = [
         "/vapt/exploits/social-engineer-toolkit", "/vapt/exploits/metasploit-framework",
-        "/vapt/exploits/ADFSpray", "/vapt/exploits/beef", "/vapt/exploits/DeathStar",
+        "/vapt/exploits/beef",
         "/vapt/exploits/mimikatz", "/vapt/exploits/Responder",
-        "/vapt/exploits/exploitdb", "/vapt/exploits/Covenant", "/vapt/exploits/merlin",
-        "/vapt/exploits/SILENTTRINITY", "/vapt/exploits/D3m0n1z3dShell"
+        "/vapt/exploits/exploitdb", "/vapt/exploits/merlin",
+        "/vapt/exploits/D3m0n1z3dShell"
     ]
     for tool in exploit_tools:
         run_command(f"cd {tool} && git pull")
+    sync_metasploit_gems()
 
     print("Updating Web Tools")
     web_tools = [
@@ -469,7 +493,7 @@ def update_toolsets():
 
     print("Updating Active Directory & Windows Tools")
     ad_windows_tools = [
-        "/vapt/ad_windows/BloodHound", "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
+        "/vapt/ad_windows/PowerSploit", "/vapt/ad_windows/ps1encode",
         "/vapt/ad_windows/Invoke-TheHash", "/vapt/ad_windows/PowerShdll",
         "/vapt/ad_windows/Rubeus", "/vapt/ad_windows/ldapdomaindump", "/vapt/ad_windows/evil-winrm-py"
     ]
@@ -515,8 +539,8 @@ def update_toolsets():
     print("Updating Vulnerability Scanners")
     vulnerability_scanners = [
         "/vapt/scanners/sqlmap", "/vapt/scanners/nmap",
-        "/vapt/scanners/fierce", "/vapt/scanners/dnsmap", "/vapt/scanners/dnsenum",
-        "/vapt/scanners/cisco-SNMP-enumeration", "/vapt/scanners/spraykatz",
+        "/vapt/scanners/fierce", "/vapt/scanners/dnsenum",
+        "/vapt/scanners/cisco-SNMP-enumeration",
         "/vapt/scanners/pyFindUncommonShares", "/vapt/scanners/enum4linux"
     ]
     for tool in vulnerability_scanners:
@@ -524,8 +548,8 @@ def update_toolsets():
 
     print("Updating OSINT/Intel Tools")
     osint_tools = [
-        "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot", "/vapt/intel/theHarvester",
-        "/vapt/intel/scrying", "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
+        "/vapt/intel/recon-ng", "/vapt/intel/spiderfoot",
+        "/vapt/intel/EyeWitness", "/vapt/intel/LinkedInDumper",
         "/vapt/intel/indicator-intelligence"
     ]
     for tool in osint_tools:

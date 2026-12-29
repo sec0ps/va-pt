@@ -1,26 +1,138 @@
+{#
+=============================================================================
+VAPT Toolkit - Vulnerability Assessment and Penetration Testing Toolkit
+=============================================================================
+
+Author: Keith Pachulski
+Company: Red Cell Security, LLC
+Email: keith@redcellsecurity.org
+Website: www.redcellsecurity.org
+
+Copyright (c) 2026 Keith Pachulski. All rights reserved.
+
+License: This software is licensed under the MIT License.
+         You are free to use, modify, and distribute this software
+         in accordance with the terms of the license.
+
+Purpose: Sources admin page. Create template and URL-watch sources, configure
+         every source with plugin-declared fields and write-only secrets,
+         probe, enable and delete.
+
+DISCLAIMER: This software is provided "as-is," without warranty of any kind,
+            express or implied, including but not limited to the warranties
+            of merchantability, fitness for a particular purpose, and non-infringement.
+            In no event shall the authors or copyright holders be liable for any claim,
+            damages, or other liability, whether in an action of contract, tort, or otherwise,
+            arising from, out of, or in connection with the software or the use or other dealings
+            in the software.
+
+NOTICE: This toolkit is intended for authorized security testing only.
+        Users are responsible for ensuring compliance with all applicable laws
+        and regulations. Unauthorized use of these tools may violate local,
+        state, federal, and international laws.
+
+=============================================================================
+-#}
 {% extends "base.html" %}
+{% block title %}Sources{% endblock %}
+{% block head %}{% if probing %}<meta http-equiv="refresh" content="6">{% endif %}{% endblock %}
 {% block content %}
-<h1>sources</h1>
-<table>
-<thead><tr><th>name</th><th>kind</th><th>enabled</th><th>base url override</th><th></th></tr></thead>
-<tbody>
+<div class="page-head">
+  <div>
+    <h1>Sources</h1>
+    <div class="sub">Where hunts and runs look. Probe a source before enabling it: onion addresses and page markup move.</div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:22px">
+  <h3>Add a source</h3>
+  <form method="post" action="{{ url_for('ui.create_source') }}" autocomplete="off">
+    <div class="field-grid">
+      <label>Type
+        <select name="plugin">{% for c in creatable %}<option value="{{ c.name }}">{{ c.label }}</option>{% endfor %}</select></label>
+      <label>Short name<input name="name" placeholder="dread-search" pattern="[a-z0-9][a-z0-9_\-]{1,31}" required></label>
+      <label>Display label<input name="label" placeholder="Dread site search"></label>
+    </div>
+    <div class="form-foot"><button type="submit" class="btn-primary">Create source</button>
+      <span class="hint">Created disabled. Configure, probe, then enable.</span></div>
+  </form>
+  <details style="margin-top:12px"><summary>Which type to use</summary>
+    {% for c in creatable %}<p><strong>{{ c.label }}</strong>: {{ c.description }}</p>{% endfor %}
+    <p class="hint">A board's own search (forum, paste site, market) is a template source with result target "site", its search URL, and your session cookie if it requires an account. A leak site's victim index, or a board's newest-threads page, is a URL watch.</p>
+  </details>
+</div>
+
 {% for s in sources %}
-<tr>
-<td>{{ s.name }}</td>
-<td>{{ s.kind }}</td>
-<td>{{ 'yes' if s.enabled else 'no' }}</td>
-<td>
-<form method="post" action="{{ url_for('ui.source_config', sid=s.id) }}" class="inline" autocomplete="off">
-<input name="base_url" value="{{ s.base_url }}" placeholder="blank uses AHMIA_BASE_URL default" size="36" autocomplete="off">
-<button>save</button>
-</form>
-</td>
-<td>
-<form method="post" action="{{ url_for('ui.toggle_source', sid=s.id) }}" class="inline" autocomplete="off"><button>toggle</button></form>
-</td>
-</tr>
+{% set p = s.probe %}
+<details class="src" id="src-{{ s.name }}">
+  <summary>
+    <span class="dot {{ 'on' if s.enabled }}" title="{{ 'enabled' if s.enabled else 'disabled' }}"></span>
+    <span>
+      <span class="src-name">{{ s.label }}</span> <span class="faint">{{ s.name }}</span>
+      <div class="src-sub">{{ s.plugin }} plugin, {{ s.kind }}{% if not s.uses_tor %}, direct (not over Tor){% endif %}{% if s.effective_url %}: <span class="mono">{{ s.effective_url }}</span>{% endif %}</div>
+    </span>
+    <span class="row">
+      {% if p and p.get('verdict') %}<span class="tag {{ 'on' if p.get('hit_count') else 'off' }}" title="{{ p.get('at', '') }}">{{ p.verdict[:40] }}</span>{% elif p and p.get('status') in ('queued', 'running') %}<span class="tag"><span class="live-dot"></span>probing</span>{% endif %}
+      <form method="post" action="{{ url_for('ui.toggle_source', sid=s.id) }}" class="inline"><button class="btn-sm {{ '' if s.enabled else 'btn-primary' }}">{{ 'Disable' if s.enabled else 'Enable' }}</button></form>
+    </span>
+  </summary>
+  <div class="src-body">
+    <p class="hint" style="margin-top:0">{{ s.description }}</p>
+    <form method="post" action="{{ url_for('ui.source_config', sid=s.id) }}" autocomplete="off">
+      <div class="field-grid">
+        {% if not s.builtin %}<label>Display label<input name="label" value="{{ s.cfg.get('label', '') }}"></label>{% endif %}
+        {% for fld in s.fields %}
+        {% set val = s.cfg.get(fld.name) %}
+        {% if fld.secret %}
+        <label>{{ fld.label }} {% if s.secret_set.get(fld.name) %}<span class="tag on">stored</span>{% endif %}
+          <input name="{{ fld.name }}" type="password" placeholder="{{ 'leave blank to keep the stored value' if s.secret_set.get(fld.name) else (fld.placeholder or '') }}" autocomplete="new-password">
+          {% if s.secret_set.get(fld.name) %}<span class="inline"><input type="checkbox" name="clear_{{ fld.name }}" value="1"> clear stored value</span>{% endif %}
+          {% if fld.help %}<span class="faint">{{ fld.help }}</span>{% endif %}
+        </label>
+        {% elif fld.type == 'textarea' %}
+        <label class="wide">{{ fld.label }}<textarea name="{{ fld.name }}" rows="4" placeholder="{{ fld.placeholder or '' }}">{{ val or '' }}</textarea>{% if fld.help %}<span class="faint">{{ fld.help }}</span>{% endif %}</label>
+        {% elif fld.type == 'bool' %}
+        {% set on = val if val is not none else fld.get('default', false) %}
+        <label class="inline"><input type="checkbox" name="{{ fld.name }}" value="1" {{ 'checked' if on }}> {{ fld.label }}</label>
+        {% elif fld.type == 'select' %}
+        <label>{{ fld.label }}<select name="{{ fld.name }}">{% for o in fld.options %}<option value="{{ o }}" {{ 'selected' if (val or '') == o }}>{{ o or 'auto' }}</option>{% endfor %}</select>{% if fld.help %}<span class="faint">{{ fld.help }}</span>{% endif %}</label>
+        {% else %}
+        <label class="{{ 'wide' if fld.name in ('search_url', 'base_url') }}">{{ fld.label }}<input name="{{ fld.name }}" value="{{ val or '' }}" placeholder="{{ fld.placeholder or '' }}">{% if fld.help %}<span class="faint">{{ fld.help }}</span>{% endif %}</label>
+        {% endif %}
+        {% endfor %}
+      </div>
+      <div class="form-foot"><button type="submit">Save</button></div>
+    </form>
+
+    <form method="post" action="{{ url_for('ui.probe_source', sid=s.id) }}" class="row" style="margin-top:16px" autocomplete="off">
+      <input name="term" placeholder="probe term, e.g. market" value="{{ p.get('term', '') if p else '' }}">
+      <button type="submit">Probe</button>
+      <span class="hint">Checks reachability, then runs one real query and shows what parsed.</span>
+    </form>
+    {% if p and p.get('status') == 'done' %}
+    <div class="probe {{ 'good' if p.get('hit_count') else 'bad' }}">
+      <strong>{{ p.verdict }}</strong> <span class="faint">{{ p.get('at', '') }}, term "{{ p.get('term', '') }}"</span>
+      {% if p.get('reach_seconds') is not none %}<div class="hint">reached in {{ p.reach_seconds }}s{% if p.get('search_seconds') is not none %}, search {{ p.search_seconds }}s{% endif %}</div>{% endif %}
+      {% if p.get('error') %}<div class="mono" style="margin-top:6px">{{ p.error }}</div>{% endif %}
+      {% for h in p.get('hits', []) %}<div style="margin-top:6px">{{ h.title }}<div class="finding-url">{{ h.url }}</div></div>{% endfor %}
+    </div>
+    {% endif %}
+
+    {% if not s.builtin %}
+    <form method="post" action="{{ url_for('ui.delete_source', sid=s.id) }}" style="margin-top:16px" onsubmit="return confirm('Delete source {{ s.name }}?')">
+      <button class="btn-sm danger">Delete source</button>
+    </form>
+    {% endif %}
+  </div>
+</details>
 {% endfor %}
-</tbody>
-</table>
-<p class="hint">only search sources are queried today. monitor sources are a plugin interface placeholder.</p>
+<script>
+(function () {
+  function openHash() {
+    var el = location.hash && document.getElementById(location.hash.slice(1));
+    if (el && el.tagName === 'DETAILS') { el.open = true; el.scrollIntoView(); }
+  }
+  window.addEventListener('hashchange', openHash); openHash();
+})();
+</script>
 {% endblock %}

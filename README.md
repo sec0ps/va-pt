@@ -8,10 +8,10 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 
 | Path | Contents |
 | --- | --- |
-| `vapt-installer.py` | Menu-driven installer and updater for the full tool environment |
+| `vapt-installer.py` | Menu-driven installer, updater, and category remover for the full tool environment |
 | `automation/` | Deterministic network exploitation orchestrator (nmap plus Metasploit) |
 | `browser-automation/` | MITM browser autopwn orchestrator (bettercap, Responder, browser_autopwn2) |
-| `darkweb-recon/` | Tor-based dark web recon with a multi-user web console |
+| `darkweb-recon/` | Tor-based dark web hunting and monitoring console with leak-site tracking, severity scoring and DefectDojo export |
 | `tools/` | Custom recon, enumeration, exploitation, and utility scripts |
 | `reporting/` | Scan-output parsers and report generators for client deliverables |
 | `wireless/` | Wireless attack framework (scan, deauth/DoS, evil-twin, captive portal, handshake/PMKID, WPA3 downgrade, WEP) and interface management |
@@ -25,7 +25,7 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 
 - Ubuntu 22
 - Internet connection
-- Root or sudo access for tool installation
+- A normal user account with sudo access (the installer does not run as root)
 
 ### Quick Start
 
@@ -34,11 +34,13 @@ The VAPT Toolkit installs, configures, and maintains a complete penetration test
 git clone https://github.com/sec0ps/va-pt.git
 cd va-pt
 
-# Run the installer
-sudo python3 vapt-installer.py
+# Run the installer as your normal user (it calls sudo itself and refuses to run as root)
+python3 vapt-installer.py
 ```
 
 The installer provisions the `/vapt` directory structure, installs base system dependencies, pulls the security tool packages, optionally installs large wordlists, and provides a bulk update path to keep everything current. bettercap is pulled from the official GitHub release binary rather than built from source. Old directory layouts from previous installs are cleaned up automatically.
+
+To remove a tool category, open the package menu (option 2), uncheck the installed category, and confirm. The installer prints the full removal plan first, then removes that category's tools, the dependencies nothing else on the host uses, and the data those tools stored, including engagement data such as loot, logs, and captures. Packages the operating system, the base install, or another tool relies on are left in place.
 
 ## Core Automation Frameworks
 
@@ -75,14 +77,15 @@ sudo python3 orchestrator.py -i eth0 --full-subnet --lhost 10.0.0.5
 
 ### Dark Web Recon Console (`darkweb-recon/`)
 
-Tor-based dark web reconnaissance for authorized OSINT and VAPT engagements. It runs manual searches from the CLI and scheduled or on-demand content searches from a multi-user Flask web console, with all fetching routed through a managed Tor instance using per-engagement stream isolation. Search sources query Ahmia over Tor, watch terms drive both the queries and a match engine over returned titles and snippets, and findings are deduplicated per workspace with a triage status of new, confirmed, or dismissed.
+Tor-based dark web reconnaissance for authorized OSINT and VAPT engagements. A multi-user Flask console runs targeted hunts and scheduled monitoring for client or personal exposure, and every fetch goes through a managed Tor instance with a separate circuit per workspace and per source. The console serves HTTPS on the node's Tailscale address with the node's own Tailscale certificate by default. Sources run in parallel and include Ahmia, Torch, Excavator, Tor66 and onion.live. The ransomware.live leak-site tracker checks whether a client has been posted as a victim. Template sources add any onion engine or a board's own search, with an optional operator session cookie. URL-watch sources fetch leak-site victim lists, board thread pages and paste feeds on every run.
 
-Watch-term types include literal, regex, domain, email, ipv4, ipv6, credential, card, btc, eth, and hash, with credential and card matches masked at rest by default. Admins manage users, workspaces, sources, terms, and schedules, while operators are scoped to their assigned workspaces. The stack ships as a Docker image with an install script.
+Watch terms are seeded from a client profile and matched against result titles, snippets and fetched page bodies. Credential and card matches are masked at rest by default. Each finding is classified (leak site, access broker, credential dump, market, forum, paste) and scored 0 to 100 into a severity band with recommended response actions. Findings export to CSV, JSON or DefectDojo Generic Findings Import JSON, and new high-severity findings can post to a webhook. `search.py` runs an unpersisted search across every enabled source and `engine_probe.py` diagnoses a single source.
 
 ```
 cd va-pt/darkweb-recon
-sudo bash install.sh
-docker compose up -d
+python3 install.py
+python3 manage.py create-admin --username admin
+python3 run.py
 ```
 
 Because this tool fetches hostile content from onion services, run it inside a dedicated research VM or a segmented network. A container is packaging, not an isolation boundary.
@@ -149,16 +152,35 @@ The installer provisions a broad third-party tool set across the following categ
 
 | Category | Tools |
 | --- | --- |
-| Exploitation | Metasploit, Covenant, Merlin, SILENTTRINITY, Impacket |
-| Web Application | Nikto, XSStrike, Dirsearch, FFUF, Kiterunner, OWASP ZAP, SQLMap, Burp Suite |
+| Exploitation | Metasploit, Merlin, Impacket |
+| Privilege Escalation | PEASS-ng (linPEAS, winPEAS), pspy |
+| Pivoting | ligolo-ng, chisel (proxy plus Linux and Windows agents) |
+| Web Application | Nikto, XSStrike, Dirsearch, FFUF, Kiterunner, OWASP ZAP, SQLMap, testssl.sh |
 | Network Scanning | Nmap, Masscan, Nuclei, Amass |
-| Active Directory | BloodHound, PowerSploit, Rubeus, Certipy, Impacket suite |
-| Mobile Security | MobSF, Objection |
+| Active Directory | BloodHound CE, PowerSploit, Rubeus, Certipy, Impacket suite |
+| Mobile Security | MobSF, Objection, jadx, Apktool, adb |
 | Cloud Security | Trivy, Checkov, Pacu, ScoutSuite |
+| Entra ID | ROADtools (roadrecon, roadtx), AzureHound |
+| Secrets Discovery | TruffleHog |
 | Credentials | John the Ripper, Hashcat, SecLists |
-| OSINT | theHarvester, Recon-ng, SpiderFoot |
+| OSINT | theHarvester, Recon-ng, SpiderFoot, gowitness, EyeWitness |
 | MITM and Capture | bettercap, Responder |
 | Wireless | aircrack-ng suite, Kismet, mdk4, eaphammer, hcxtools |
+
+### BloodHound Community Edition
+
+The toolkit installs SpecterOps' `bloodhound-cli`, which runs BloodHound CE as Docker containers. Docker is off at boot by default on toolkit hosts, so start it first:
+
+```
+sudo systemctl start docker
+bloodhound-cli install
+```
+
+The console listens on `127.0.0.1:8080`, the same port ZAP and Burp use by default, so stop it with `bloodhound-cli down` or move the proxy when running both. Collect with `bloodhound-ce-python`, NetExec, or AzureHound. The Legacy `bloodhound-python` collector and its data are not compatible with CE.
+
+### Retired tools
+
+Covenant, SILENTTRINITY, DeathStar, ADFSpray, spraykatz, dnsmap, scrying, and BloodHound Legacy are no longer installed. If any are present, the package menu and Update Toolsets offer to remove them.
 
 ## Professional Services
 

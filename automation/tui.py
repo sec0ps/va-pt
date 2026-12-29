@@ -104,6 +104,7 @@ _STATE_STYLE = {
     HostState.ATTACKING: f"bold {_LK_AMBER}",
     HostState.COMPROMISED: f"bold {_LK_OK}",
     HostState.CLEAN: _LK_FAINT,
+    HostState.INCOMPLETE: f"bold {_LK_AMBER}",
     HostState.UNREACHABLE: f"bold {_LK_AMBER}",
     HostState.ERROR: f"bold {_LK_CRIT}",
 }
@@ -265,6 +266,7 @@ class Dashboard:
         _seg(counts, "  atk ", str(stats.attacking), f"bold {_LK_AMBER}")
         _seg(counts, "  pwn ", str(stats.compromised), f"bold {_LK_OK}")
         _seg(counts, "  clean ", str(stats.clean), _LK_FAINT)
+        _seg(counts, "  part ", str(stats.incomplete), _LK_AMBER)
         _seg(counts, "  err ", str(stats.errored), f"bold {_LK_CRIT}")
         _seg(counts, "  sess ", str(stats.sessions), _LK_INFO)
         _seg(counts, "  cred ", str(stats.credentials), f"bold {_LK_AMBER}")

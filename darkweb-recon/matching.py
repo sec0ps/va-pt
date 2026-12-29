@@ -13,7 +13,11 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Watch-term entity extractors, phrase/literal matchers, and the content match engine for the darkweb recon subsystem. Provides case-insensitive full-phrase literal matching, typed extractors (email, domain, ip, crypto, hash, credential, card) that can be scoped to a term, credential/card masking, and query-string construction that phrase-quotes multi-word literal terms.
+# Purpose: Watch-term entity extractors, matchers and query construction for the
+#          darkweb recon subsystem. Provides literal, any-word, regex and typed
+#          extractor matching with domain-scoped credentials and masking,
+#          validation that retires stored matches older matcher versions
+#          produced, and match-context snippets.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -29,9 +33,14 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/matching.py
 
-"""Watch-term entity extractors and match engine."""
+"""Watch-term entity extractors, match engine, and query construction.
+
+A watch term has a type and an optional value. Valued terms drive engine queries
+(query_for_term) and match that value; blank extractor terms pull every value of
+their type out of whatever the valued terms surfaced. Credential and card matches
+are masked at rest unless CREDENTIAL_MASK is off.
+"""
 
 import re
 
@@ -50,9 +59,9 @@ TERM_TYPES = (
     "hash",
 )
 
-# NOTE snippet-only matching for now, tagged for deep-body expansion in a later increment.
-# Extractor terms scan the returned title and snippet. Deep matching against the fetched
-# onion page body is intentionally not wired here yet.
+# Matchers run against the result title and snippet, plus the fetched page body
+# when body matching is enabled (worker.py, bounded per job by body_match_cap), and
+# against the full page text of URL-watch monitor pages.
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 DOMAIN_RE = re.compile(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}\b")
@@ -193,8 +202,17 @@ class Matcher:
         for match in CRED_RE.finditer(text):
             user = match.group(1)
             secret = match.group(2)
-            if self.term and self.term.lower() != user.lower():
-                continue
+            if secret.startswith("//") or user.lower() in ("http", "https", "ftp", "socks5h", "socks5"):
+                continue  # a url scheme, not a user:password pair
+            if self.term:
+                want, have = self.term.lower(), user.lower()
+                # "@acme.com" scopes to every account on the domain; any other
+                # value must appear in the username (exact address or handle).
+                if want.startswith("@"):
+                    if not have.endswith(want):
+                        continue
+                elif want not in have:
+                    continue
             if self.mask_credentials:
                 secret = mask_secret(secret)
             results.append("%s:%s" % (user, secret))
@@ -215,6 +233,33 @@ class Matcher:
             else:
                 results.append(digits)
         return results
+
+
+MASKED_PAN_RE = re.compile(r"^\d{6}\*+\d{4}$")
+
+
+def match_still_valid(term_type, term_value, matched_value):
+    """Could the current matcher for this term have produced matched_value?
+
+    Used to retire matches stored by older matcher versions -- for example a
+    credential "match" that is just the search term, with no user:password pair.
+    It checks shape and term scoping only; whether the value is still on the
+    page is what evidence capture records. Hunt matches (no stored term) for
+    literal, any and regex cannot be re-checked and are kept.
+    """
+    value = matched_value or ""
+    if term_value is None and term_type in ("literal", "any", "regex"):
+        return True
+    if term_type == "card":
+        digits = re.sub(r"\D", "", term_value or "")
+        if MASKED_PAN_RE.match(value):
+            return not digits or value.startswith(digits[:6])
+        return (value.isdigit() and 13 <= len(value) <= 19 and luhn_valid(value)
+                and (not digits or value.startswith(digits)))
+    matcher = Matcher(None, term_value, term_type, mask_credentials=False,
+                      per_term_cap=10 ** 6, value_cap=10 ** 6)
+    produced = {v.lower() for v in matcher.apply(value)}
+    return value.lower() in produced
 
 
 def build_matchers(terms, config):
@@ -264,3 +309,21 @@ def query_for_term(term):
     if term.get("term_type") == "literal" and " " in value and '"' not in value:
         return '"%s"' % value
     return value
+
+
+def context(text, value, width=240):
+    """A window of text around the first occurrence of value, for a finding
+    snippet on a monitor page where the whole page is the hit."""
+    if not text:
+        return ""
+    idx = text.lower().find((value or "").lower()) if value else -1
+    if idx < 0:
+        return text[:width * 2]
+    start = max(0, idx - width)
+    end = min(len(text), idx + len(value) + width)
+    return ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
+
+
+def adhoc_term(value, term_type):
+    """A transient term for an ad-hoc hunt that is not saved to the workspace."""
+    return {"id": None, "term": value, "term_type": term_type, "enabled": 1}

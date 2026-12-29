@@ -105,6 +105,7 @@ class HostState(str, Enum):
     ATTACKING = "attacking"       # exploit fire, login brute, and unauth run
     COMPROMISED = "compromised"   # proven: session, credential, or access
     CLEAN = "clean"               # alive, fully attacked, nothing proven
+    INCOMPLETE = "incomplete"     # testing stopped at a time limit, nothing proven
     UNREACHABLE = "unreachable"   # was live, then stopped answering mid-run
     ERROR = "error"
 
@@ -126,7 +127,7 @@ ACTIVE_STATES = frozenset({
 RESULT_STATES = frozenset({HostState.COMPROMISED})
 TERMINAL_STATES = frozenset({
     HostState.DOWN, HostState.COMPROMISED, HostState.CLEAN, HostState.ERROR,
-    HostState.UNREACHABLE,
+    HostState.UNREACHABLE, HostState.INCOMPLETE,
 })
 _COMPLETED = TERMINAL_STATES
 
@@ -134,20 +135,24 @@ _COMPLETED = TERMINAL_STATES
 # point after discovery, including after it was already proven compromised. It is
 # deliberately distinct from DOWN, which means the host never answered discovery at
 # all. Collapsing the two would relabel a host the test knocked over as "never up"
-# and hide both the availability impact and the coverage gap.
+# and hide both the availability impact and the coverage gap. INCOMPLETE is distinct
+# from DOWN and CLEAN for the same reason: we stopped looking, so neither "nothing
+# there" nor "nothing wrong" is a result the run can stand behind.
 _TRANSITIONS = {
-    HostState.QUEUED: frozenset({HostState.DISCOVERED, HostState.DOWN}),
+    HostState.QUEUED: frozenset({HostState.DISCOVERED, HostState.DOWN,
+                                 HostState.INCOMPLETE}),
     HostState.DISCOVERED: frozenset({HostState.SCANNING, HostState.UNREACHABLE}),
     HostState.SCANNING: frozenset({HostState.ANALYZED, HostState.UNREACHABLE}),
     HostState.ANALYZED: frozenset({HostState.ATTACKING, HostState.CLEAN,
-                                   HostState.UNREACHABLE}),
+                                   HostState.INCOMPLETE, HostState.UNREACHABLE}),
     HostState.ATTACKING: frozenset({HostState.COMPROMISED, HostState.CLEAN,
-                                    HostState.UNREACHABLE}),
+                                    HostState.INCOMPLETE, HostState.UNREACHABLE}),
     HostState.DOWN: frozenset(),
     HostState.COMPROMISED: frozenset({HostState.UNREACHABLE}),
     # clean can still be upgraded to compromised when the late global brute phase
     # finds a credential on a host the per-host attack left clean.
     HostState.CLEAN: frozenset({HostState.COMPROMISED, HostState.UNREACHABLE}),
+    HostState.INCOMPLETE: frozenset({HostState.COMPROMISED, HostState.UNREACHABLE}),
     HostState.UNREACHABLE: frozenset(),
     HostState.ERROR: frozenset(),
 }
@@ -297,6 +302,14 @@ class Credential:
     module: str                    # the login scanner that found it
     session_id: str = ""           # set when the login opened a session
     found_at: float = field(default_factory=_now)
+    verified: bool = False         # a separate login with it succeeded
+    suspect: bool = False          # matches a known false-positive pattern
+
+    @property
+    def counts(self) -> bool:
+        """Whether this is evidence of access. A suspect guess is not until a login
+        proves it."""
+        return self.verified or bool(self.session_id) or not self.suspect
 
     @classmethod
     def from_dict(cls, d):
@@ -304,7 +317,9 @@ class Credential:
                    username=d.get("username", ""), password=d.get("password", ""),
                    module=d.get("module", ""),
                    session_id=str(d.get("session_id", "")),
-                   found_at=float(d.get("found_at", _now())))
+                   found_at=float(d.get("found_at", _now())),
+                   verified=bool(d.get("verified", False)),
+                   suspect=bool(d.get("suspect", False)))
 
 
 @dataclass
@@ -345,6 +360,7 @@ class Host:
     last_op: str = ""              # description of the last operation started
     last_op_at: float = 0.0        # when that operation started
     unreachable_cause: str = ""    # last_op frozen at the moment the breaker tripped
+    incomplete: str = ""           # why testing is partial, empty when it is not
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
 
@@ -374,8 +390,10 @@ class Host:
 
     @property
     def is_compromised(self) -> bool:
-        """Proven impact: a session, a credential, or a confirmed access."""
-        return bool(self.sessions or self.credentials or self.access)
+        """Proven impact: a session, a confirmed access, or a credential that is not
+        an unproven suspect guess."""
+        return bool(self.sessions or self.access
+                    or any(c.counts for c in self.credentials))
 
     @classmethod
     def from_dict(cls, d):
@@ -395,6 +413,7 @@ class Host:
         h.last_op = d.get("last_op", "")
         h.last_op_at = float(d.get("last_op_at", 0.0) or 0.0)
         h.unreachable_cause = d.get("unreachable_cause", "")
+        h.incomplete = d.get("incomplete", "")
         h.created_at = float(d.get("created_at", _now()))
         h.updated_at = float(d.get("updated_at", h.created_at))
         h.services = [Service.from_dict(x) for x in d.get("services", [])]
@@ -429,6 +448,7 @@ class Stats:
     phase: str
     mode: str
     elapsed: float
+    incomplete: int = 0            # hosts only partly tested, whatever their state
 
 
 @dataclass(frozen=True)
@@ -481,6 +501,8 @@ class RunState:
     def transition(self, ip, new_state):
         with self._lock:
             h = self._hosts[ip]
+            if new_state == HostState.CLEAN and h.incomplete:
+                new_state = HostState.INCOMPLETE  # partly tested is not clean
             if new_state == h.state:
                 return
             if new_state != HostState.ERROR:
@@ -610,6 +632,23 @@ class RunState:
             h.credentials.append(cred)
             h.updated_at = _now()
 
+    def verify_credential(self, ip, cred: Credential):
+        """Mark a recorded credential proven by a separate successful login."""
+        with self._lock:
+            for c in self._hosts[ip].credentials:
+                if (c.port, c.username, c.password) == (
+                        cred.port, cred.username, cred.password):
+                    c.verified = True
+
+    def set_incomplete(self, ip, reason):
+        """Record that testing of this host is partial and why. The host keeps
+        moving through the pipeline on what was found, but can no longer end
+        CLEAN."""
+        with self._lock:
+            h = self._hosts[ip]
+            h.incomplete = "; ".join(x for x in (h.incomplete, str(reason)) if x)
+            h.updated_at = _now()
+
     def add_access(self, ip, acc: Access):
         with self._lock:
             h = self._hosts[ip]
@@ -678,10 +717,15 @@ class RunState:
         with self._lock:
             counts = {s: 0 for s in HostState}
             sessions = cves = exploit_cves = credentials = access = 0
+            incomplete = unswept = 0
             for h in self._hosts.values():
                 counts[h.state] += 1
                 sessions += len(h.sessions)
-                credentials += len(h.credentials)
+                credentials += sum(1 for c in h.credentials if c.counts)
+                if h.incomplete:
+                    incomplete += 1
+                    if h.state == HostState.INCOMPLETE and not h.services:
+                        unswept += 1    # never answered, so not known to be live
                 access += len(h.access)
                 cves += h.cve_count
                 exploit_cves += h.exploit_cve_count
@@ -692,7 +736,7 @@ class RunState:
             return Stats(
                 total=total,
                 queued=queued,
-                live=total - queued - down,
+                live=total - queued - down - unswept,
                 down=down,
                 unreachable=counts[HostState.UNREACHABLE],
                 scanning=counts[HostState.SCANNING],
@@ -711,6 +755,7 @@ class RunState:
                 phase=self.phase,
                 mode=self.mode,
                 elapsed=_now() - self.started_at,
+                incomplete=incomplete,
             )
 
     def _select(self, states, limit):
@@ -928,6 +973,8 @@ def _credential_row(host, cred):
         "password": cred.password,
         "exploited": bool(cred.session_id),
         "session_id": cred.session_id or None,
+        "verified": cred.verified or bool(cred.session_id),
+        "suspect": cred.suspect,
     }
 
 

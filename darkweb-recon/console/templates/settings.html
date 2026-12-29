@@ -14,7 +14,8 @@ License: This software is licensed under the MIT License.
          You are free to use, modify, and distribute this software
          in accordance with the terms of the license.
 
-Purpose: Admin settings page. Renders live and restart-group configuration values for inline editing and per-value reset.
+Purpose: Settings admin page. Live and restart settings with saved, environment
+         and default precedence, including choice and optional values.
 
 DISCLAIMER: This software is provided "as-is," without warranty of any kind,
             express or implied, including but not limited to the warranties
@@ -30,7 +31,6 @@ NOTICE: This toolkit is intended for authorized security testing only.
         state, federal, and international laws.
 
 =============================================================================
-Location: darkweb-recon/console/templates/settings.html
 -#}
 {% extends "base.html" %}
 {% macro row(r) %}
@@ -38,43 +38,39 @@ Location: darkweb-recon/console/templates/settings.html
 <td>{{ r.label }}</td>
 <td>
 {% if r.type == 'bool' %}
-<select name="{{ r.name }}">
-<option value="true" {% if r.value %}selected{% endif %}>true</option>
-<option value="false" {% if not r.value %}selected{% endif %}>false</option>
-</select>
+<select name="{{ r.name }}"><option value="true" {{ 'selected' if r.value }}>on</option><option value="false" {{ 'selected' if not r.value }}>off</option></select>
 {% elif r.type == 'int' %}
-<input type="number" name="{{ r.name }}" value="{{ r.value }}"{% if r.min is not none %} min="{{ r.min }}"{% endif %}{% if r.max is not none %} max="{{ r.max }}"{% endif %} autocomplete="off">
+<input type="number" name="{{ r.name }}" value="{{ r.value }}"{% if r.min is not none %} min="{{ r.min }}"{% endif %}{% if r.max is not none %} max="{{ r.max }}"{% endif %} style="width:120px">
+{% elif r.type == 'choice' %}
+<select name="{{ r.name }}">{% for o in r.options %}<option value="{{ o }}" {{ 'selected' if r.value == o }}>{{ o }}</option>{% endfor %}</select>
 {% else %}
-<input type="text" name="{{ r.name }}" value="{{ r.value }}" size="44" autocomplete="off">
+<input type="text" name="{{ r.name }}" value="{{ r.value }}" style="width:100%;min-width:260px">
 {% endif %}
 </td>
 <td class="hint">{{ r.source }}</td>
-<td class="hint mono">{{ r.default }}</td>
-<td><label class="inline"><input type="checkbox" name="reset_{{ r.name }}"> reset</label></td>
+<td class="hint mono">{{ r.default if r.default != '' else '(blank)' }}</td>
+<td><label class="inline hint"><input type="checkbox" name="reset_{{ r.name }}"> reset</label></td>
 </tr>
 {% endmacro %}
+{% block title %}Settings{% endblock %}
 {% block content %}
-<h1>settings</h1>
-<p class="hint">saved values override environment variables, which override defaults. check reset on a row to clear the saved value and fall back to env or default when you save.</p>
-
+<div class="page-head">
+  <div>
+    <h1>Settings</h1>
+    <div class="sub">Saved values override environment variables, which override defaults. Tick reset and save to fall back.</div>
+  </div>
+</div>
 <form method="post" action="{{ url_for('ui.save_settings') }}" autocomplete="off">
-
-<h2>live <small>apply on the next search or analyze</small></h2>
+<h2>Live <small>apply to the next run or analysis</small></h2>
 <table>
-<thead><tr><th>setting</th><th>value</th><th>source</th><th>default</th><th></th></tr></thead>
-<tbody>
-{% for r in live %}{{ row(r) }}{% endfor %}
-</tbody>
+<thead><tr><th>Setting</th><th>Value</th><th>Source</th><th>Default</th><th></th></tr></thead>
+<tbody>{% for r in live %}{{ row(r) }}{% endfor %}</tbody>
 </table>
-
-<h2>restart <small>apply after the service is restarted</small></h2>
+<h2>Restart <small>apply after the service restarts</small></h2>
 <table>
-<thead><tr><th>setting</th><th>value</th><th>source</th><th>default</th><th></th></tr></thead>
-<tbody>
-{% for r in restart %}{{ row(r) }}{% endfor %}
-</tbody>
+<thead><tr><th>Setting</th><th>Value</th><th>Source</th><th>Default</th><th></th></tr></thead>
+<tbody>{% for r in restart %}{{ row(r) }}{% endfor %}</tbody>
 </table>
-
-<div class="row"><button type="submit">save</button></div>
+<div class="form-foot"><button type="submit" class="btn-primary">Save settings</button></div>
 </form>
 {% endblock %}

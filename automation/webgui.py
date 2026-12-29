@@ -235,6 +235,7 @@ def _credential_dict(c):
     return {
         "service": c.service, "port": c.port, "username": c.username,
         "password": c.password, "module": c.module, "session_id": c.session_id,
+        "verified": c.verified, "suspect": c.suspect,
     }
 
 
@@ -261,6 +262,7 @@ def host_dict(h):
         "error": h.error, "notes": h.notes,
         "last_op": h.last_op,
         "unreachable_cause": h.unreachable_cause,
+        "incomplete": h.incomplete,
         "updated_at": h.updated_at,
     }
 
@@ -268,7 +270,8 @@ def host_dict(h):
 def stats_dict(s):
     return {
         "total": s.total, "queued": s.queued, "live": s.live, "down": s.down,
-        "unreachable": s.unreachable, "scanning": s.scanning,
+        "unreachable": s.unreachable, "incomplete": s.incomplete,
+        "scanning": s.scanning,
         "analyzed": s.analyzed, "attacking": s.attacking,
         "compromised": s.compromised, "clean": s.clean, "errored": s.errored,
         "completed": s.completed, "sessions": s.sessions,
@@ -963,6 +966,9 @@ def _scan_worker(job, targets, full_ports):
                 if st == HostState.QUEUED:
                     run.transition(ip, HostState.DISCOVERED)
                 live.append(ip)
+            elif st == HostState.QUEUED and dr is not None and dr.timed_out:
+                run.set_incomplete(ip, "discovery hit the per-host time limit")
+                run.transition(ip, HostState.INCOMPLETE)
             elif st == HostState.QUEUED:
                 run.transition(ip, HostState.DOWN)
         APP.tick()
@@ -973,9 +979,9 @@ def _scan_worker(job, targets, full_ports):
             run.transition(ip, HostState.SCANNING)
             run.set_host_op(ip, f"version/vulners scan of {ip}")
             try:
-                ports = None if full_ports else [s.port for s in
-                                                 run.host_copy(ip).services]
-                hostname, os_family, services = scanner.vulners_scan(ip, ports)
+                known = [s.port for s in run.host_copy(ip).services]
+                hostname, os_family, services, gap = scanner.vulners_scan(
+                    ip, None if full_ports else known, known=known)
             except NmapError as e:
                 run.set_error(ip, f"scan failed: {e}")
                 continue
@@ -985,6 +991,8 @@ def _scan_worker(job, targets, full_ports):
                 run.set_fingerprint(ip, os_match=os_family)
             if services:
                 run.set_services(ip, services)
+            if gap:
+                run.set_incomplete(ip, gap)
             run.transition(ip, HostState.ANALYZED)
             _populate_candidates(ip)
             APP.tick()

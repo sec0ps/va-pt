@@ -13,7 +13,12 @@
 #          You are free to use, modify, and distribute this software
 #          in accordance with the terms of the license.
 #
-# Purpose: Bounded same-onion crawler and page text extractor for the darkweb recon subsystem. Fetches pages over Tor, strips scripts/styles, extracts visible text and onion links into an inert report, and exposes single-page text extraction used for matching watch terms against result page bodies.
+# Purpose: Bounded same-host crawler and evidence rendering for the darkweb recon
+#          subsystem. Extracts visible text and links into inert reports, builds
+#          sanitized non-executing HTML snapshots, masks credential secrets and
+#          highlights matched values in them, and renders them to PNG with
+#          offline, script-free headless Chromium so nothing from the source site
+#          ever loads.
 #
 # DISCLAIMER: This software is provided "as-is," without warranty of any kind,
 #             express or implied, including but not limited to the warranties
@@ -29,10 +34,13 @@
 #         state, federal, and international laws.
 #
 # =============================================================================
-# Location: darkweb-recon/analyzer.py
 
 """Bounded same-onion crawler that extracts visible text and links for inert review."""
 
+import os
+import sys
+import subprocess
+import threading
 import logging
 import re
 from urllib.parse import urljoin, urlparse
@@ -95,15 +103,129 @@ def inert_snapshot(raw_html):
     return str(soup)
 
 
+def visible_text(raw_html, cap=200000):
+    """Visible text of a page the way the crawler extracts it."""
+    soup = BeautifulSoup(raw_html or "", "lxml")
+    for tag in soup(list(STRIP_TAGS)):
+        tag.decompose()
+    lines = [line.strip() for line in soup.get_text("\n", strip=True).splitlines()]
+    return "\n".join(line for line in lines if line)[:cap]
+
+
+def mark_values(snapshot_html, needles, banner_text=None):
+    """Wrap every case-insensitive occurrence of each needle in <mark> inside an
+    inert snapshot, and optionally replace the banner with evidence details."""
+    soup = BeautifulSoup(snapshot_html, "lxml")
+    needles = sorted({n for n in needles if n and len(n) >= 3}, key=len, reverse=True)
+    if needles:
+        pattern = re.compile("|".join(re.escape(n) for n in needles), re.IGNORECASE)
+        for node in list(soup.find_all(string=True)):
+            parent = node.parent.name if node.parent else ""
+            if parent in ("style", "title", "mark") or not pattern.search(node):
+                continue
+            parts, last = [], 0
+            for m in pattern.finditer(node):
+                parts.append(str(node)[last:m.start()])
+                mark = soup.new_tag("mark")
+                mark["style"] = "background:#ffd400;color:#000;padding:0 2px;outline:2px solid #e02435"
+                mark.string = m.group(0)
+                parts.append(mark)
+                last = m.end()
+            parts.append(str(node)[last:])
+            for piece in parts:
+                node.insert_before(piece)
+            node.extract()
+    if banner_text:
+        body = soup.body or soup
+        first = body.find("div")
+        if first is not None and "inert snapshot" in first.get_text():
+            first.string = banner_text
+            first["style"] = ("background:#15191f;color:#dde3ea;border-bottom:2px solid #e02435;"
+                              "padding:8px 12px;font:12px monospace;white-space:pre-wrap")
+    return str(soup)
+
+
+def mask_credential_pairs(snapshot_html):
+    """Mask the secret half of every user:password pair in a snapshot's text, the
+    same way stored credential matches are masked, so a highlighted snapshot
+    and its screenshot never show a live password."""
+    import matching
+    soup = BeautifulSoup(snapshot_html, "lxml")
+
+    def repl(m):
+        user, secret = m.group(1), m.group(2)
+        if secret.startswith("//") or user.lower() in ("http", "https", "ftp", "socks5h", "socks5"):
+            return m.group(0)
+        return m.group(0)[:len(m.group(0)) - len(secret)] + matching.mask_secret(secret)
+
+    for node in list(soup.find_all(string=True)):
+        if node.parent is not None and node.parent.name in ("style",):
+            continue
+        new = matching.CRED_RE.sub(repl, str(node))
+        if new != str(node):
+            node.replace_with(new)
+    return str(soup)
+
+
+_SCREENSHOT_LOCK = threading.Lock()
+
+
+def render_screenshot(snapshot_html, path):
+    """Render an inert snapshot to PNG with headless Chromium. Returns None on
+    success or a short reason it was skipped.
+
+    The browser renders the sanitized snapshot only: JavaScript off, the context
+    offline and every request aborted, so nothing from the original site loads
+    (the sanitizer has already removed images and media). Chromium is downloaded
+    once on first use; missing system libraries are reported with the command
+    that installs them.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return "playwright is not installed in the runtime venv"
+    with _SCREENSHOT_LOCK:
+        for attempt in (1, 2):
+            try:
+                with sync_playwright() as pw:
+                    args = ["--no-sandbox"] if os.geteuid() == 0 else []
+                    browser = pw.chromium.launch(args=args)
+                    try:
+                        context = browser.new_context(java_script_enabled=False, offline=True,
+                                                      viewport={"width": 1280, "height": 900})
+                        page = context.new_page()
+                        page.route("**/*", lambda route: route.abort())
+                        page.set_content(snapshot_html, wait_until="domcontentloaded",
+                                         timeout=30000)
+                        page.screenshot(path=path, full_page=True, timeout=30000)
+                    finally:
+                        browser.close()
+                return None
+            except Exception as exc:
+                message = str(exc)
+                if attempt == 1 and "Executable doesn't exist" in message:
+                    log.info("downloading headless chromium for evidence screenshots")
+                    proc = subprocess.run([sys.executable, "-m", "playwright", "install",
+                                           "chromium"], capture_output=True, text=True)
+                    if proc.returncode == 0:
+                        continue
+                    return "chromium download failed: %s" % (proc.stderr.strip()[-200:])
+                if "dependencies" in message.lower() or "install-deps" in message:
+                    return ("chromium is missing system libraries; install them once with: "
+                            "sudo %s -m playwright install-deps chromium" % sys.executable)
+                return "screenshot failed: %s" % message.splitlines()[0][:200]
+        return "screenshot failed"
+
+
 class Analyzer:
     def __init__(self, config):
         self.config = config
 
-    def crawl(self, root_url, fetcher, isolation="default"):
+    def crawl(self, root_url, fetcher, isolation="default", headers=None, direct=False):
         root_url = self._normalize(root_url)
-        root_host = self._onion_host(root_url)
+        root_host = self._onion_host(root_url) or (urlparse(root_url).hostname or "").lower()
         if not root_host:
-            raise FetchError("finding url is not an onion, cannot analyze")
+            raise FetchError("finding url has no host, cannot analyze")
 
         pages = []
         visited = set()
@@ -117,7 +239,7 @@ class Analyzer:
             if url in visited:
                 continue
             visited.add(url)
-            page = self._fetch_page(url, fetcher, isolation, root_host)
+            page = self._fetch_page(url, fetcher, isolation, root_host, headers, direct)
             if page is None:
                 continue
             pages.append(page)
@@ -133,7 +255,7 @@ class Analyzer:
 
         return pages
 
-    def page_text(self, url, fetcher, isolation="default"):
+    def page_text(self, url, fetcher, isolation="default", headers=None, direct=False):
         """Fetch a single page over Tor and return its extracted visible text.
 
         Reuses the crawl's fetch/strip/collapse path but does not follow links,
@@ -142,12 +264,13 @@ class Analyzer:
         """
         target = self._normalize(url)
         root_host = self._onion_host(target) or ""
-        page = self._fetch_page(target, fetcher, isolation, root_host)
+        page = self._fetch_page(target, fetcher, isolation, root_host, headers, direct)
         return page["text"] if page else ""
 
-    def _fetch_page(self, url, fetcher, isolation, root_host):
+    def _fetch_page(self, url, fetcher, isolation, root_host, headers=None, direct=False):
         try:
-            result = fetcher.get_with_retry(url, isolation=isolation)
+            result = fetcher.get_with_retry(url, isolation=isolation, headers=headers,
+                                            direct=direct)
         except FetchError as exc:
             log.warning("analyze fetch failed for %s: %s", url, exc)
             return None
@@ -181,11 +304,12 @@ class Analyzer:
                 continue
             seen.add(full)
             host = self._onion_host(full)
+            full_host = (urlparse(full).hostname or "").lower()
             out.append({
                 "url": full,
                 "anchor": anchor.get_text(" ", strip=True)[:200],
                 "is_onion": host is not None,
-                "is_internal": host is not None and host == root_host,
+                "is_internal": full_host == root_host,
             })
             if len(out) >= self.config.analyze_max_links_per_page:
                 break

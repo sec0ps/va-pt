@@ -44,7 +44,12 @@ import subprocess
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent.absolute()
-VENV_DIR = SCRIPT_DIR / ".venv"
+# Central, user-owned venv location shared by the va-pt tools, kept out of the
+# execution directory and the repo tree. Override the base with VA_PT_VENV.
+_VENV_BASE = os.environ.get("VA_PT_VENV") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+    "va-pt", "venvs")
+VENV_DIR = Path(_VENV_BASE) / "zap_cleanup"
 HSQLDB_JAR = SCRIPT_DIR / "hsqldb.jar"
 REQUIRED_PACKAGES = ["jaydebeapi"]
 
@@ -77,6 +82,7 @@ def _ensure_venv():
     # Create the venv if it does not exist yet
     if not venv_python.exists():
         print(f"[*] Creating virtual environment: {VENV_DIR}")
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
 
     # Verify dependencies inside the venv, install if any are missing
